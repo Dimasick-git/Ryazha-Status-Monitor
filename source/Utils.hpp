@@ -22,6 +22,15 @@ inline tsl::Color monitorGlassBackground(tsl::Color color) {
     return color;
 }
 
+// Подложка поверх стеклянной панели (карточки полного режима): под стеклом почти прозрачная — размытый кадр игры виден и
+// сквозь карточки, они лишь чуть темнее панели. Плотнее (альфа 6) стекло под подложкой затемняется до трети, и панель из
+// карточек выглядела неподвижной. Без стекла — цвет как есть.
+inline tsl::Color monitorGlassPlate(tsl::Color color) {
+    if (ryzGlassBackdropReady && ryzGlassBackdropReady() && color.a > 2)
+        color.a = 2;
+    return color;
+}
+
 // rgltr_services.cpp (no changes needed here—just compile it once)
 #include <switch.h>
 #include "rgltr.h"

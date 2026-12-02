@@ -521,11 +521,17 @@ public:
         GetConfigSettings(&settings);
         loadWidgetLayout();
         if (settings.useRyazhaTheme) {
-            // Theme resources are still initialized for Ryazha styling, but the
-            // Full-mode colour settings remain authoritative.  Previously this
-            // block overwrote every selected colour after config loading.
+            // «Тема Ryzhand» (по умолчанию) — полный режим в цветах темы, как остальные окна: фон панели — фон темы,
+            // карточки — как таблицы меню, заголовки, подписи и значения — как в таблицах, полоски и шкалы — цвет
+            // выделения. Выключена — цвета из настроек режима (цвета в конфигураторе).
             tsl::initializeTheme();
             tsl::initializeThemeVars();
+            settings.backgroundColor      = tsl::defaultBackgroundColor.rgba;
+            settings.focusBackgroundColor = tsl::tableBGColor.rgba;
+            settings.separatorColor       = tsl::highlightColor1.rgba;
+            settings.catColor1            = tsl::headerTextColor.rgba;
+            settings.catColor2            = tsl::sectionTextColor.rgba;
+            settings.textColor            = tsl::infoTextColor.rgba;
         }
         tsl::defaultBackgroundColor = monitorGlassBackground(tsl::Color(settings.backgroundColor)); // apply Full's bg color to the tesla draw path
         mutexInit(&mutex_BatteryChecker);
@@ -590,12 +596,13 @@ public:
             constexpr int systemY = 486;
             constexpr int systemH = 132;
 
-            const tsl::Color panelFill = monitorGlassBackground(tsl::Color(settings.focusBackgroundColor));
+            const tsl::Color panelFill = monitorGlassPlate(tsl::Color(settings.focusBackgroundColor));
             const tsl::Color titleColor(settings.catColor1);
             const tsl::Color labelColor(settings.catColor2);
             const tsl::Color textColor(settings.textColor);
             const tsl::Color accentColor(settings.separatorColor);
-            const tsl::Color meterTrack(settings.backgroundColor);
+            const tsl::Color meterTrack = settings.useRyazhaTheme ? tsl::trackBarEmptyColor
+                                                                  : tsl::Color(settings.backgroundColor);
 
             if (fullPanelHidden) {
                 for (int i = 0; i < WIDGET_COUNT; ++i) {
