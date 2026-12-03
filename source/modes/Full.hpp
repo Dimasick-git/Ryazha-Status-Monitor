@@ -274,7 +274,8 @@ private:
         }
         // A 1280-wide Full framebuffer is itself fixed at screen X=0. The
         // original 448-wide fallback can still be edge-aligned as before.
-        layerScreenX = canvasWidth > 448 ? 0 : (settings.setPosRight ? 832 : 0);
+        // В меню HOME (второй загрузчик) окно у правого края — его ставит библиотека.
+        layerScreenX = canvasWidth > 448 ? 0 : ((settings.setPosRight || tsl::overlayDockedMode()) ? 832 : 0);
         focusCardScale = std::clamp(readWidgetInt("focus_scale", 100) / 100.0f, 0.60f, maxFocusScale());
         const int focusW = static_cast<int>(std::lround(400.0f * focusCardScale));
         const int focusH = static_cast<int>(std::lround(438.0f * focusCardScale));
@@ -500,6 +501,8 @@ private:
     // requested side. Shared by both the joystick-flip and swipe-flip paths
     // in handleInput (always called from the main thread).
     void applyPositionFlip(bool wantRight) {
+        // В меню HOME окно стоит справа, рядом с быстрыми настройками: влево его не переставлять.
+        if (tsl::overlayDockedMode()) return;
         // The wide Full canvas must stay at screen X=0; only its cards move.
         // Moving this layer would move and clip the complete dashboard again.
         if (widgetCanvasWidth() > 448) return;
@@ -543,7 +546,7 @@ public:
         idletick1.store(systemtickfrequency_impl, std::memory_order_relaxed);
         idletick2.store(systemtickfrequency_impl, std::memory_order_relaxed);
         idletick3.store(systemtickfrequency_impl, std::memory_order_relaxed);
-        setFreeLayerX(layerScreenX);
+        if (!tsl::overlayDockedMode()) setFreeLayerX(layerScreenX);   // справа в меню HOME слой ставит библиотека
         if (settings.disableScreenshots) {
             tsl::gfx::Renderer::get().removeScreenshotStacks();
         }

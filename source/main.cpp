@@ -1223,6 +1223,11 @@ inline void setupMode(const std::string& modeType = "") {
                 ult::DefaultFramebufferHeight = 720;
             }
         } // else 1080p dims set by setup1080pIfEnabled
+    } else if (modeType == "full" && tsl::overlayDockedMode()) {
+        // Правое окно меню HOME (второй загрузчик): полный режим — окном 448x720 у правого края, как прочие окна там.
+        // Широкий кадр с откреплёнными карточками стоит с x=0 — встал бы слева.
+        ult::DefaultFramebufferWidth = 448;
+        ult::DefaultFramebufferHeight = 720;
     } else {
         if (!ult::limitedMemory) {
             ult::DefaultFramebufferWidth = 1280;
