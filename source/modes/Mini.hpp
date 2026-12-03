@@ -497,9 +497,9 @@ public:
                         const int touchX = state.touches[0].x;
                         const int touchY = state.touches[0].y;
                         
-                        // Touch coordinates are global while the VI layer moves.
-                        // Do not reject a valid hold against stale layer-local bounds.
-                        const bool inBounds = (touchX < 1280 && touchY < 720);
+                        // Палец лёг на HUD (рамка последнего кадра, не окно оверлея или панель sys-quick на этом месте) —
+                        // решается в миг касания, дальше до отпускания как решено: слой едет за пальцем, рамка отстаёт.
+                        const bool inBounds = wasTouching ? touchSequenceValid : hudtouch::pressOnHud(touchX, touchY);
                         
                         // Latch validity on the press edge only. If the finger went down
                         // outside the overlay, this contact can never arm repositioning,
@@ -529,6 +529,7 @@ public:
                         touchHoldStart = 0;
                         wasTouching = false;
                         touchSequenceValid = false;
+                        hudtouch::release();
                         overlay->buttonState.touchDragActive.exchange(false, std::memory_order_acq_rel);
                     }
                     
@@ -1772,6 +1773,9 @@ public:
             // bordered rect nor its colour wheel are built/drawn.
             const s32 borderOffset = settings.useBorder ? 1 : 0;
             // Apply to all drawing calls
+            // Где HUD на экране — для касаний (hudtouch).
+            hudtouch::publish(cachedBaseX + _frameOffsetX + clippingOffsetX, cachedBaseY + drawY + clippingOffsetY,
+                              static_cast<int>(overlayWidth), static_cast<int>(cachedHeight));
             renderer->drawRoundedRectSingleThreaded(
                 cachedBaseX + _frameOffsetX + clippingOffsetX + borderOffset, 
                 cachedBaseY + drawY + clippingOffsetY + borderOffset,
@@ -5069,7 +5073,9 @@ public:
         static bool pinchActive = false;
         static size_t pinchStartHandheld = 0, pinchStartDocked = 0, pinchStart1080 = 0;
         static float pinchStartDistance = 0.0f;
-        const bool pinchDetected = currentTouchDetected && rawTouchState.count >= 2;
+        // Щипок — только у касания, начатого на HUD (не в меню рядом).
+        const bool pinchDetected = currentTouchDetected && rawTouchState.count >= 2 &&
+                                   hudtouch::owned.load(std::memory_order_acquire);
         if (pinchDetected) {
             const float dx = static_cast<float>(rawTouchState.touches[1].x) - static_cast<float>(rawTouchState.touches[0].x);
             const float dy = static_cast<float>(rawTouchState.touches[1].y) - static_cast<float>(rawTouchState.touches[0].y);

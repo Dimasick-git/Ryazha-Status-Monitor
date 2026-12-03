@@ -134,9 +134,9 @@ public:
                         const int touchX = state.touches[0].x;
                         const int touchY = state.touches[0].y;
                         
-                        // Touch coordinates are global while the VI layer moves.
-                        // Do not reject a valid hold against stale layer-local bounds.
-                        const bool inBounds = (touchX < 1280 && touchY < 720);
+                        // Палец лёг на HUD (рамка последнего кадра, не окно оверлея или панель sys-quick на этом месте) —
+                        // решается в миг касания, дальше до отпускания как решено: слой едет за пальцем, рамка отстаёт.
+                        const bool inBounds = wasTouching ? touchSequenceValid : hudtouch::pressOnHud(touchX, touchY);
                         
                         // Latch validity on the press edge only. If the finger went down
                         // outside the overlay, this contact can never arm repositioning,
@@ -166,6 +166,7 @@ public:
                         touchHoldStart = 0;
                         wasTouching = false;
                         touchSequenceValid = false;
+                        hudtouch::release();
                         overlay->buttonState.touchDragActive.exchange(false, std::memory_order_acq_rel);
                     }
                     
@@ -420,6 +421,8 @@ public:
             // Corner radius in sp (tenths of a space) -> px. _crSpace is already
             // computed above (reused from the borderThicknessPx calculation).
             const s32 cornerRadius = (s32)(_crSpace * (float)settings.cornerRadiusSp / 10.0f + 0.5f);
+            // Где HUD на экране — для касаний (hudtouch).
+            hudtouch::publish(posX, posY, static_cast<int>(totalWidth), static_cast<int>(totalHeight));
             renderer->drawRoundedRectSingleThreaded(
                 posX + borderOffset, 
                 posY + borderOffset, 
@@ -708,7 +711,9 @@ public:
         static bool pinchActive = false;
         static uint8_t pinchStartPercent = 100;
         static float pinchStartDistance = 0.0f;
-        const bool pinchDetected = currentTouchDetected && rawTouchState.count >= 2;
+        // Щипок — только у касания, начатого на HUD (не в меню рядом).
+        const bool pinchDetected = currentTouchDetected && rawTouchState.count >= 2 &&
+                                   hudtouch::owned.load(std::memory_order_acquire);
         if (pinchDetected) {
             const float dx = static_cast<float>(rawTouchState.touches[1].x) - static_cast<float>(rawTouchState.touches[0].x);
             const float dy = static_cast<float>(rawTouchState.touches[1].y) - static_cast<float>(rawTouchState.touches[0].y);

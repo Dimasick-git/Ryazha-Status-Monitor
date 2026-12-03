@@ -31,6 +31,49 @@ inline tsl::Color monitorGlassPlate(tsl::Color color) {
     return color;
 }
 
+// Режимы HUD (Mini, FPS, график, разрешения): удержание пальца берёт HUD и тащит, щипок меняет шрифт — только если палец
+// лёг на сам HUD. С 35f34f0 (20.08) удержание и щипок считались в любом месте экрана, и HUD таскался, жужжал и менял
+// шрифт от касаний меню оверлея, панели sys-quick и окна справа (03.12: «Status Monitor реагирует на касания в меню, когда
+// не надо»). Где HUD — рамка последнего кадра: координаты кадра -> касаний (1280x720) через место и размер слоя (слой
+// ездит вместе с HUD, а касания — на весь экран). Окно оверлея или панель sys-quick на месте касания — касание их.
+namespace hudtouch {
+inline std::atomic<int> left{0}, top{0}, right{0}, bottom{0};
+inline std::atomic<bool> drawn{false};
+// Касание началось на HUD (поток опроса касаний, до отпускания пальца).
+inline std::atomic<bool> owned{false};
+
+// Рисующий поток, каждый кадр: рамка HUD в координатах кадра.
+inline void publish(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0 || !tsl::cfg::FramebufferWidth || !tsl::cfg::FramebufferHeight) return;
+    const float sx = (1280.0f * tsl::cfg::LayerWidth) / (static_cast<float>(tsl::cfg::ScreenWidth) * tsl::cfg::FramebufferWidth);
+    const float sy = (720.0f * tsl::cfg::LayerHeight) / (static_cast<float>(tsl::cfg::ScreenHeight) * tsl::cfg::FramebufferHeight);
+    const float ox = (1280.0f * tsl::cfg::LayerPosX) / tsl::cfg::ScreenWidth;
+    const float oy = (720.0f * tsl::cfg::LayerPosY) / tsl::cfg::ScreenHeight;
+    left.store(static_cast<int>(ox + x * sx), std::memory_order_relaxed);
+    top.store(static_cast<int>(oy + y * sy), std::memory_order_relaxed);
+    right.store(static_cast<int>(ox + (x + w) * sx + 0.999f), std::memory_order_relaxed);
+    bottom.store(static_cast<int>(oy + (y + h) * sy + 0.999f), std::memory_order_relaxed);
+    drawn.store(true, std::memory_order_release);
+}
+
+// Поток опроса касаний, в миг касания: палец на HUD и не в окне оверлея или панели sys-quick.
+inline bool pressOnHud(int x, int y) {
+    constexpr int Pad = 8;
+    bool on = drawn.load(std::memory_order_acquire) &&
+              x >= left.load(std::memory_order_relaxed) - Pad && x <= right.load(std::memory_order_relaxed) + Pad &&
+              y >= top.load(std::memory_order_relaxed) - Pad && y <= bottom.load(std::memory_order_relaxed) + Pad;
+    if (on) {
+        tsl::dock::readOther();
+        if (tsl::dock::insideOther(x)) on = false;
+    }
+    owned.store(on, std::memory_order_release);
+    return on;
+}
+
+// Палец отпущен.
+inline void release() { owned.store(false, std::memory_order_release); }
+}  // namespace hudtouch
+
 // rgltr_services.cpp (no changes needed here—just compile it once)
 #include <switch.h>
 #include "rgltr.h"
