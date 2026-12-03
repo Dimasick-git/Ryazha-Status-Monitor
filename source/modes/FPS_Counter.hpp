@@ -129,7 +129,7 @@ public:
         wasDockedAtLaunch = is1080p || (performanceMode == ApmPerformanceMode_Boost);
 
         // Load saved frame offsets
-        frameOffsetX = settings.frameOffsetX;
+        frameOffsetX = hudStartX(settings.frameOffsetX, "fps-counter");   // справа — своё место
         frameOffsetY = settings.frameOffsetY;
         // Scale framePadding so it represents the same visual size across modes.
         framePadding = (size_t)(settings.framePadding * displayScale + 0.5f);
@@ -709,7 +709,7 @@ public:
             if (hasMoved) {
                 // Save position when touch drag ends
                 auto iniData = ult::getParsedDataFromIniFile(configIniPath);
-                iniData["fps-counter"]["frame_offset_x"] = std::to_string(frameOffsetX);
+                iniData["fps-counter"][hudXKey()] = std::to_string(frameOffsetX);
                 iniData["fps-counter"]["frame_offset_y"] = std::to_string(frameOffsetY);
                 ult::saveIniFileData(configIniPath, iniData);
             }
@@ -776,7 +776,7 @@ public:
         } else if ((!currentPlusHeld && oldPlusHeld) && isDragging) {
             // Button just released - stop joystick dragging
             auto iniData = ult::getParsedDataFromIniFile(configIniPath);
-            iniData["fps-counter"]["frame_offset_x"] = std::to_string(frameOffsetX);
+            iniData["fps-counter"][hudXKey()] = std::to_string(frameOffsetX);
             iniData["fps-counter"]["frame_offset_y"] = std::to_string(frameOffsetY);
             ult::saveIniFileData(configIniPath, iniData);
             isDragging = false;

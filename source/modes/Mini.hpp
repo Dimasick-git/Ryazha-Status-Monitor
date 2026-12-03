@@ -352,7 +352,7 @@ public:
         mutexInit(&mutex_BatteryChecker);
         mutexInit(&mutex_Misc);
         //alphabackground = 0x0;
-        frameOffsetX = settings.frameOffsetX;
+        frameOffsetX = hudStartX(settings.frameOffsetX, "mini");   // справа — своё место
         frameOffsetY = settings.frameOffsetY;
         // framePadding stays a fixed pixel value (scaled for 1080p density). The
         // space-unit paddings (spacing / horizontal / vertical / cornerRadius) are
@@ -5288,7 +5288,7 @@ public:
             if (hasMoved) {
                 // Save position when touch drag ends
                 auto iniData = ult::getParsedDataFromIniFile(configIniPath);
-                iniData["mini"]["frame_offset_x"] = std::to_string(frameOffsetX);
+                iniData["mini"][hudXKey()] = std::to_string(frameOffsetX);
                 iniData["mini"]["frame_offset_y"] = std::to_string(frameOffsetY);
                 ult::saveIniFileData(configIniPath, iniData);
             }
@@ -5372,7 +5372,7 @@ public:
         } else if ((!currentPlusHeld && oldPlusHeld) && isDragging) {
             // Button just released - stop joystick dragging
             auto iniData = ult::getParsedDataFromIniFile(configIniPath);
-            iniData["mini"]["frame_offset_x"] = std::to_string(frameOffsetX);
+            iniData["mini"][hudXKey()] = std::to_string(frameOffsetX);
             iniData["mini"]["frame_offset_y"] = std::to_string(frameOffsetY);
             ult::saveIniFileData(configIniPath, iniData);
             isDragging = false;

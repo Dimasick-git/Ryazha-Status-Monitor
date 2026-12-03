@@ -884,6 +884,8 @@ public:
                 const uint16_t barBgColor = plusFocusActive.load(std::memory_order_acquire)
                     ? settings.focusBackgroundColor
                     : settings.backgroundColor;
+                // Стеклу — только полоса: захват и размытие под ней, а не по всему кадру.
+                if (ryzGlassSetRegion) ryzGlassSetRegion(0, barY, tsl::cfg::FramebufferWidth, barH);
                 renderer->drawRect(0, barY, tsl::cfg::FramebufferWidth, barH, a(monitorGlassBackground(barBgColor)));
             }
 

@@ -42,8 +42,10 @@ inline std::atomic<bool> drawn{false};
 // Касание началось на HUD (поток опроса касаний, до отпускания пальца).
 inline std::atomic<bool> owned{false};
 
-// Рисующий поток, каждый кадр: рамка HUD в координатах кадра.
+// Рисующий поток, каждый кадр: рамка HUD в координатах кадра. Та же рамка — стеклу: захват и размытие только под HUD
+// (кадр HUD — на весь экран, а стекло видно лишь под самим HUD).
 inline void publish(int x, int y, int w, int h) {
+    if (ryzGlassSetRegion) ryzGlassSetRegion(x, y, w, h);
     if (w <= 0 || h <= 0 || !tsl::cfg::FramebufferWidth || !tsl::cfg::FramebufferHeight) return;
     const float sx = (1280.0f * tsl::cfg::LayerWidth) / (static_cast<float>(tsl::cfg::ScreenWidth) * tsl::cfg::FramebufferWidth);
     const float sy = (720.0f * tsl::cfg::LayerHeight) / (static_cast<float>(tsl::cfg::ScreenHeight) * tsl::cfg::FramebufferHeight);
@@ -121,6 +123,21 @@ const std::string folderpath = "sdmc:/switch/.overlays/";
 // Use const string_view for paths to avoid string copying
 constexpr const char* directoryPath = "sdmc:/config/status-monitor/";
 constexpr const char* configIniPath = "sdmc:/config/status-monitor/config.ini";
+
+// Режим HUD из правого окна (второй загрузчик, меню HOME) — справа: своё место там — ключ dock_frame_offset_x (его пишет
+// перетаскивание справа), нет ключа — у правого края (x = 1280: отрисовка прижимает рамку к краю). Место слева
+// (frame_offset_x) правое окно не трогает.
+inline const char* hudXKey() { return tsl::overlayDockedMode() ? "dock_frame_offset_x" : "frame_offset_x"; }
+inline int hudStartX(int configured, const char* section) {
+    if (!tsl::overlayDockedMode()) return configured;
+    const std::string value = ult::parseValueFromIniSection(configIniPath, section, "dock_frame_offset_x");
+    if (!value.empty()) {
+        char* end = nullptr;
+        const long x = std::strtol(value.c_str(), &end, 10);
+        if (end && *end == '\0') return static_cast<int>(x);
+    }
+    return 1280;
+}
 constexpr const char* ryazhahandConfigIniPath = "sdmc:/config/ryazhahand/config.ini";
 constexpr const char* teslaConfigIniPath = "sdmc:/config/tesla/config.ini";
 

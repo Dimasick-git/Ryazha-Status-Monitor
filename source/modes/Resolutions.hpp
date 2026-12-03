@@ -44,7 +44,7 @@ public:
         GetConfigSettings(&settings);
         
         // Load saved frame offsets
-        frameOffsetX = settings.frameOffsetX;
+        frameOffsetX = hudStartX(settings.frameOffsetX, "game_resolutions");   // справа — своё место
         frameOffsetY = settings.frameOffsetY;
         framePadding = settings.framePadding;
         
@@ -589,7 +589,7 @@ public:
             if (hasMoved) {
                 // Save position when touch drag ends
                 auto iniData = ult::getParsedDataFromIniFile(configIniPath);
-                iniData["game_resolutions"]["frame_offset_x"] = std::to_string(frameOffsetX);
+                iniData["game_resolutions"][hudXKey()] = std::to_string(frameOffsetX);
                 iniData["game_resolutions"]["frame_offset_y"] = std::to_string(frameOffsetY);
                 ult::saveIniFileData(configIniPath, iniData);
             }
@@ -661,7 +661,7 @@ public:
         } else if ((!currentPlusHeld && oldPlusHeld) && isDragging) {
             // Button just released - stop joystick dragging
             auto iniData = ult::getParsedDataFromIniFile(configIniPath);
-            iniData["game_resolutions"]["frame_offset_x"] = std::to_string(frameOffsetX);
+            iniData["game_resolutions"][hudXKey()] = std::to_string(frameOffsetX);
             iniData["game_resolutions"]["frame_offset_y"] = std::to_string(frameOffsetY);
             ult::saveIniFileData(configIniPath, iniData);
             isDragging = false;
