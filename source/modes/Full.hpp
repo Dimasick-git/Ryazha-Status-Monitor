@@ -414,6 +414,23 @@ private:
         focusCardY = std::clamp(focusCardY, 8, 720 - height - 8);
     }
 
+    // Касание монитора — по его панели, открытой карточке или откреплённой карточке. Окно оверлея или панель sys-quick на
+    // месте касания — касание их, мимо панели и карточек — игры: такой жест монитор не трогает до отпускания пальца
+    // (03.12: «реагирует на касание, когда нажимаю просто на экран»). Места окон — из их файлов (как у HUD-режимов).
+    static bool touchOnOtherWindow(int screenX) {
+        tsl::dock::readOther();
+        return tsl::dock::insideOther(screenX);
+    }
+
+    // Открытая карточка — там, где нарисована (с тем же прижатием к краям кадра, что и при отрисовке).
+    bool insideFocusedCard(int localX, int localY) const {
+        const int width = static_cast<int>(std::lround(400.0f * focusCardScale));
+        const int height = static_cast<int>(std::lround(438.0f * focusCardScale));
+        const int x = std::clamp(focusCardX, 8, widgetCanvasWidth() - width - 8);
+        const int y = std::clamp(focusCardY, 8, 720 - height - 8);
+        return localX >= x && localX < x + width && localY >= y && localY < y + height;
+    }
+
     // Full's Plus-hold positioning poller. fullSwipeExitEvent is a global
     // (zero-initialized
     // like threadexit) - using a class member LEvent without leventCreate
@@ -1321,7 +1338,22 @@ public:
             const int localY = screenY;
             const bool multiTouch = touchCount > 1;
 
+            // Щипок растягивает открытую карточку, только если лёг на неё (палец или середина щипка) и не в чужом окне; жест,
+            // начатый мимо (по игре, по окну рядом), щипком карточки уже не станет. Раньше — любые два пальца где угодно.
+            bool pinchOnFocused = false;
             if (multiTouch && focusCard != FocusCard::None && focusCardProgress > 0.75f) {
+                if (focusPinching) {
+                    pinchOnFocused = touchTargetsFocusedCard;
+                } else if (!focusTouchWasDown || !focusSwipeConsumed) {
+                    const HidTouchScreenState& s = ult::currentTouchState;
+                    const int x0 = static_cast<int>(s.touches[0].x), y0 = static_cast<int>(s.touches[0].y);
+                    const int x1 = static_cast<int>(s.touches[1].x), y1 = static_cast<int>(s.touches[1].y);
+                    pinchOnFocused = !touchOnOtherWindow(x0) && !tsl::dock::insideOther(x1) &&
+                                     (insideFocusedCard(x0 - layerScreenX, y0) || insideFocusedCard(x1 - layerScreenX, y1) ||
+                                      insideFocusedCard((x0 + x1) / 2 - layerScreenX, (y0 + y1) / 2));
+                }
+            }
+            if (pinchOnFocused) {
                 const HidTouchScreenState& state = ult::currentTouchState;
                 const float pinchDx = static_cast<float>(state.touches[1].x) - static_cast<float>(state.touches[0].x);
                 const float pinchDy = static_cast<float>(state.touches[1].y) - static_cast<float>(state.touches[0].y);
@@ -1364,12 +1396,14 @@ public:
                 const float centerY = (static_cast<float>(state.touches[0].y) +
                                        static_cast<float>(state.touches[1].y)) * 0.5f;
 
+                const bool freshGesture = !focusTouchWasDown;
                 if (!focusTouchWasDown) {
                     focusTouchWasDown = true;
                     focusTouchStartNs = armTicksToNs(armGetSystemTick());
                 }
 
-                if (!focusPinching) {
+                // Щипок откреплённой карточки — только у жеста, начатого на ней (не по игре и не в окне рядом).
+                if (!focusPinching && (freshGesture || !focusSwipeConsumed)) {
                     FocusCard pinchCard = hitPinnedWidget(
                         static_cast<int>(state.touches[0].x) - layerScreenX,
                         static_cast<int>(state.touches[0].y));
@@ -1380,6 +1414,10 @@ public:
                     }
                     if (pinchCard == FocusCard::None)
                         pinchCard = hitPinnedWidget(static_cast<int>(centerX), static_cast<int>(centerY));
+                    if (pinchCard != FocusCard::None &&
+                        (touchOnOtherWindow(static_cast<int>(state.touches[0].x)) ||
+                         tsl::dock::insideOther(static_cast<int>(state.touches[1].x))))
+                        pinchCard = FocusCard::None;
 
                     if (pinchCard != FocusCard::None) {
                         auto& widget = widgets[cardIndex(pinchCard)];
@@ -1432,14 +1470,24 @@ public:
                 dragStartFocusX = focusCardX;
                 dragStartFocusY = focusCardY;
 
-                if (focusCard != FocusCard::None) {
-                    touchTargetCard = focusCard;
-                    touchTargetsFocusedCard = true;
-                    const int focusW = static_cast<int>(std::lround(400.0f * focusCardScale));
-                    const int buttonLeft = focusCardX + focusW - static_cast<int>(std::lround(58.0f * focusCardScale));
-                    touchTargetsPinButton = localX >= buttonLeft && localX < focusCardX + focusW &&
-                                            localY >= focusCardY + 6 &&
-                                            localY < focusCardY + static_cast<int>(std::lround(55.0f * focusCardScale));
+                // Чьё касание — решается в миг касания и держится до отпускания: окно оверлея или панель sys-quick на этом
+                // месте — их; открытая карточка — только под пальцем (раньше тап в любом месте экрана её закрывал, а
+                // протяжка тащила); мимо панели и карточек — игры.
+                const bool onPanel = !fullPanelHidden && localX >= 0 && localX < 448;
+                if (touchOnOtherWindow(screenX)) {
+                    focusSwipeConsumed = true;
+                } else if (focusCard != FocusCard::None) {
+                    if (insideFocusedCard(localX, localY)) {
+                        touchTargetCard = focusCard;
+                        touchTargetsFocusedCard = true;
+                        const int focusW = static_cast<int>(std::lround(400.0f * focusCardScale));
+                        const int buttonLeft = focusCardX + focusW - static_cast<int>(std::lround(58.0f * focusCardScale));
+                        touchTargetsPinButton = localX >= buttonLeft && localX < focusCardX + focusW &&
+                                                localY >= focusCardY + 6 &&
+                                                localY < focusCardY + static_cast<int>(std::lround(55.0f * focusCardScale));
+                    } else {
+                        focusSwipeConsumed = true;
+                    }
                 } else {
                     touchTargetCard = hitPinnedWidget(localX, localY);
                     if (touchTargetCard != FocusCard::None) {
@@ -1456,6 +1504,8 @@ public:
                         else if (localY >= 376 && localY < 478) touchTargetCard = FocusCard::Temperatures;
                         else if (localY >= 486 && localY < 618) touchTargetCard = FocusCard::System;
                     }
+                    // Мимо панели и карточек — касание игры (свайп переворота — с края самой панели).
+                    if (touchTargetCard == FocusCard::None && !onPanel) focusSwipeConsumed = true;
                 }
             } else if (multiTouch) {
                 focusTouchMoved = true;

@@ -379,8 +379,6 @@ private:
         static constexpr u64 POLL_NS              = 32'000'000ULL;   // 32 ms sleep / exit check
         static constexpr u64 SWIPE_WINDOW_NS      = 150'000'000ULL;  // 150 ms gesture window
         static constexpr int SWIPE_DIST_PX        = 84;              // framebuffer pixels
-        static constexpr int SWIPE_EDGE_PX        = 32;              // touch must start within 16 px of top/bottom edge
-        static constexpr int SCREEN_HEIGHT_PX     = 720;             // framebuffer height
         // Plus-hold threshold is user-configurable ("Button Move Delay").
         // settings is fully populated by GetConfigSettings() in the constructor,
         // which runs before this thread is created, so reading it here is safe.
@@ -400,6 +398,7 @@ private:
         HidTouchScreenState state = {0};
         bool touching             = false;
         int  initialY             = 0;
+        bool startedOnBar         = false;   // палец лёг на полосу (не в окне оверлея или панели sys-quick)
         u64  touchStartNs         = 0;
         u64  plusHoldStart        = 0;
 
@@ -421,6 +420,9 @@ private:
                     touching     = true;
                     initialY     = ty;
                     touchStartNs = nowNs;
+                    // Свайп переворота — только с самой полосы и не в окне оверлея или панели sys-quick на её месте: раньше
+                    // хватало начать в 32 px от края экрана, и свайп по меню игры или окну рядом переворачивал полосу.
+                    startedOnBar = hudtouch::pressOnHud(static_cast<int>(state.touches[0].x), ty);
                 } else if (!self->swipeFlipPending.load(std::memory_order_acquire)) {
                     // Gesture in progress, no flip queued yet — check thresholds
                     const u64 elapsed = nowNs - touchStartNs;
@@ -428,11 +430,7 @@ private:
                         const int  deltaY   = ty - initialY;
                         const bool atTop    = !self->settings.setPosBottom;
                         const bool atBottom =  self->settings.setPosBottom;
-                        // Touch must have started within SWIPE_EDGE_PX of the
-                        // relevant screen edge — same guard tesla uses for swipe-to-open.
-                        const bool startedAtEdge = (atTop    && initialY <= SWIPE_EDGE_PX) ||
-                                                   (atBottom && initialY >= SCREEN_HEIGHT_PX - SWIPE_EDGE_PX);
-                        if (startedAtEdge &&
+                        if (startedOnBar &&
                             ((atTop    && deltaY >=  SWIPE_DIST_PX) ||
                              (atBottom && deltaY <= -SWIPE_DIST_PX))) {
                             if (isRendering) {
@@ -446,6 +444,7 @@ private:
                 }
             } else {
                 // No touch — reset so the next finger-down starts a fresh gesture
+                if (touching) hudtouch::release();
                 touching = false;
             }
 
@@ -884,8 +883,9 @@ public:
                 const uint16_t barBgColor = plusFocusActive.load(std::memory_order_acquire)
                     ? settings.focusBackgroundColor
                     : settings.backgroundColor;
-                // Стеклу — только полоса: захват и размытие под ней, а не по всему кадру.
-                if (ryzGlassSetRegion) ryzGlassSetRegion(0, barY, tsl::cfg::FramebufferWidth, barH);
+                // Стеклу — только полоса: захват и размытие под ней, а не по всему кадру. Та же рамка — касаниям: свайп
+                // переворота — только с самой полосы.
+                hudtouch::publish(0, barY, tsl::cfg::FramebufferWidth, barH);
                 renderer->drawRect(0, barY, tsl::cfg::FramebufferWidth, barH, a(monitorGlassBackground(barBgColor)));
             }
 

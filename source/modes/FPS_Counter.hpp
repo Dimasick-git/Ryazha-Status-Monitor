@@ -677,6 +677,10 @@ public:
             triggerOnFeedback();
             hasMoved = false;
             initialTouchPos = activeTouchPos;
+            // Место за краем (справа без своего места — x = 1280, у края HUD держит только отрисовка) — сначала к краю:
+            // иначе палец «выбирал» запас за краем, и HUD не двигался (03.12: «режим вообще не реагирует на касание»).
+            frameOffsetX = std::max(minX, std::min(maxX, frameOffsetX));
+            frameOffsetY = std::max(minY, std::min(maxY, frameOffsetY));
             initialFrameOffsetX = frameOffsetX;
             initialFrameOffsetY = frameOffsetY;
         } else if (!pinchDetected && currentTouchDetected && isDragging && !currentPlusHeld) {
