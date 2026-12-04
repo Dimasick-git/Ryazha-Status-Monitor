@@ -675,22 +675,23 @@ std::atomic<bool> SharedMemoryUsed{false};
 // Генерация кадров (FSR, 04.12): ядро FSR в игре кладёт в общую память SaltyNX блок «FSRF» — кадры игры и кадры на
 // экране (игра + сгенерированные). С генерацией главная цифра монитора — кадры на экране, их же рисуют графики (шкала —
 // до частоты экрана, без потолка 30), рядом пометка «FG» и кадры игры. Без генерации всё как было — по NX-FPS.
-// Формат согласован с Веткой 1(FSR) 04.12: 24 байта, всё по 4 байта (распределитель SaltyNX даёт смещения кратно 4),
-// время записи — мс в 32 битах (атомарно). NX-FPS при генерации считает только кадры игры: вставленные кадры ядро
+// Формат v2 согласован с Веткой 1(FSR) 04.12: 20 байт, всё по 4 байта (распределитель SaltyNX даёт смещения кратно 4),
+// время записи — мс в 32 битах (атомарно). 24 байта не помещались: сисмодуль SaltyNX выдаёт блок, только если размер
+// строго меньше остатка, а свободно ровно 24. NX-FPS при генерации считает только кадры игры: вставленные кадры ядро
 // показывает внутри того же перехвата показа, а NX-FPS считает один раз на вызов игры.
 struct FsrFgBlock {
-    uint32_t magic;          // "FSRF"
-    uint8_t version;         // 1
-    uint8_t active;          // 1 — такт держит вставку и кадры вставляются
-    uint8_t show;            // сколько развёрток держится вставленный кадр (1 — окно 30 к/с, 2-3 — редкие кадры); 0 — нет
-    uint8_t reserved;
-    float gameFps;           // кадров игры в секунду, ~за 1 с
-    float displayFps;        // кадров на экран в секунду (игра + вставленные), ~за 1 с; на редких кадрах ~2x игры
-    uint32_t gameFrames;     // кадров игры с начала
-    uint32_t tickMs;         // armGetSystemTick() / 19200 последней записи: мс, 32 бита
+    uint32_t magic;          // "FSRF", ядро ставит последним
+    uint8_t version;         // 2
+    uint8_t active;          // 1 — такт держит вставку и за последнее окно на экран ушёл хотя бы один вставленный кадр
+    uint8_t show;            // сколько развёрток держится вставленный кадр (1 — окно 30, 2-3 — редкие кадры); 0 — нет
+    uint8_t reserved;        // 0
+    float gameFps;           // кадров игры в секунду, окно ~0,5 с
+    float displayFps;        // картинок на экран в секунду (игра + вставленные), окно ~0,5 с; на редких кадрах ~2x игры
+    uint32_t tickMs;         // armGetSystemTick() / 19200 последней записи (на каждом кадре игры): мс, 32 бита
 } NX_PACKED;
-static_assert(sizeof(FsrFgBlock) == 24, "FsrFgBlock: 24 байта, как у ядра FSR");
+static_assert(sizeof(FsrFgBlock) == 20, "FsrFgBlock: 20 байт, как у ядра FSR (v2)");
 constexpr uint32_t FsrFgMagic = 0x46525346;   // "FSRF"
+constexpr uint8_t FsrFgVersion = 2;
 constexpr uint32_t FsrFgStaleMs = 1500;       // запись старше — генерации нет
 
 inline FsrFgBlock* FsrFg = nullptr;
@@ -707,7 +708,7 @@ inline FsrFgBlock* searchFgBlock() {
     for (uintptr_t off = 0; off + sizeof(FsrFgBlock) <= 0x1000; off += 4) {
         FsrFgBlock v;
         std::memcpy(&v, reinterpret_cast<const void*>(base + off), sizeof(v));
-        if (v.magic == FsrFgMagic && v.version >= 1 && v.version < 16 && v.active <= 1 && v.show <= 8)
+        if (v.magic == FsrFgMagic && v.version == FsrFgVersion && v.active <= 1 && v.show <= 8 && v.reserved == 0)
             return reinterpret_cast<FsrFgBlock*>(base + off);
     }
     return nullptr;
@@ -725,7 +726,7 @@ inline bool readFg(float& display, float& game) {
     }
     FsrFgBlock v;
     std::memcpy(&v, FsrFg, sizeof(v));
-    if (v.magic != FsrFgMagic) {   // блок пропал: память переписана
+    if (v.magic != FsrFgMagic || v.version != FsrFgVersion) {   // блок пропал или другая раскладка: искать заново
         FsrFg = nullptr;
         return false;
     }
