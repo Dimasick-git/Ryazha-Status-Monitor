@@ -1,0 +1,36 @@
+# Author: Dimasick-git
+#
+# Раз в 6 часов: lib/libryazhahand -> вершина libryazhahand-deko, проверочная сборка (как в build-release.yml, без упаковки),
+# ветка deko-sync и issue «ждёт проверки». В main не пушит — вливает пушер после прогона на консоли.
+# Логика общая для всех оверлеев: Dimasick-git/libryazhahand-deko/.github/workflows/bump-consumer.yml
+name: deko-sync
+
+on:
+  schedule:
+    - cron: '50 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force-build:
+        description: Собрать, даже если deko не менялась
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: deko-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    uses: Dimasick-git/libryazhahand-deko/.github/workflows/bump-consumer.yml@main
+    with:
+      submodule-path: lib/libryazhahand
+      image: devkitpro/devkita64:latest
+      force-build: ${{ inputs.force-build == true }}
+      build: |
+        python3 scripts/validate_source.py
+        make -j"$(nproc)"
+        test -s Ryazha-Status-Monitor.ovl
