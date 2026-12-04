@@ -442,6 +442,7 @@ private:
     bool plusFocusWasActive = false;             // edge-detect: was active last handleInput frame
     bool focusClearOnRelease = false;            // deferred frame-limiter re-enable after focus ends
     Thread swipePollThread;
+    bool swipePollStarted = false;   // поток опроса создан и запущен (иначе — в журнал окон)
 
     bool originalUseRightAlignment = ult::useRightAlignment;
     tsl::Color originalBackgroundColor = tsl::defaultBackgroundColor;
@@ -451,65 +452,70 @@ private:
     // Plus-hold focus mode: sets plusFocusActive after a configurable hold
     // ("Button Move Delay", default 1000 ms); cleared on release.
     // While active, handleInput switches to focusBackgroundColor and handles joystick flips.
+    // Опрос потока режима: поток зовёт шаг раз в 32 мс; не создался поток (общий запас потоков группы апплетов — у окна
+    // справа в меню HOME он кончался, 04.12) — тот же шаг зовёт handleInput, каждый кадр.
+    struct SwipePoll {
+        PadState pad_p1{}, pad_handheld{};
+        bool ready = false;
+        u64 plusHoldStart = 0;
+    };
+    SwipePoll swipeFallback;   // состояние опроса из handleInput (поток не создался)
+
+    static void swipePollStep(FullOverlay* self, SwipePoll& s) {
+        // Plus-hold threshold is user-configurable ("Button Move Delay").
+        const u64 PLUS_HOLD_NS = (u64)self->settings.buttonMoveDelayMs * 1'000'000ULL;
+        if (!s.ready) {
+            // HID setup — same as Mini's touch poll thread: allow P1 + Handheld.
+            const HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
+            hidSetSupportedNpadIdType(id_list, 2);
+            padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+            padInitialize(&s.pad_p1,       HidNpadIdType_No1);
+            padInitialize(&s.pad_handheld, HidNpadIdType_Handheld);
+            s.ready = true;
+        }
+
+        const u64 nowNs = armTicksToNs(armGetSystemTick());
+
+        // -- Plus-hold focus mode ------------------------------------------
+        padUpdate(&s.pad_p1);
+        padUpdate(&s.pad_handheld);
+        const u64 keysHeld = padGetButtons(&s.pad_p1) | padGetButtons(&s.pad_handheld);
+        const bool plusOnly = (keysHeld & KEY_PLUS) && !(keysHeld & ~KEY_PLUS & ALL_KEYS_MASK);
+
+        if (plusOnly) {
+            if (s.plusHoldStart == 0) s.plusHoldStart = nowNs;
+            if (!self->plusFocusActive.load(std::memory_order_acquire) &&
+                (nowNs - s.plusHoldStart) >= PLUS_HOLD_NS) {
+                // Hold threshold reached - activate focus mode and stop the
+                // frame limiter so handleInput can render at full speed.
+                self->plusFocusActive.store(true, std::memory_order_release);
+                if (isRendering) {
+                    isRendering = false;
+                    leventSignal(&renderingStopEvent);
+                }
+                triggerOnFeedback();
+            }
+        } else {
+            if (self->plusFocusActive.load(std::memory_order_acquire)) {
+                // Plus released while focus mode was active - deactivate.
+                self->plusFocusActive.store(false, std::memory_order_release);
+                triggerOffFeedback(true);
+            }
+            s.plusHoldStart = 0;
+        }
+    }
+
     static void swipePollFunc(void* arg) {
         auto* self = static_cast<FullOverlay*>(arg);
-
-        static constexpr u64 POLL_NS          = 32'000'000ULL;   // 32 ms sleep / exit check
-        // Plus-hold threshold is user-configurable ("Button Move Delay").
-        // settings is fully populated by GetConfigSettings() in the constructor,
-        // which runs before this thread is created, so reading it here is safe.
-        // Note: there is no touch_move_delay for this mode — touch repositioning
-        // is a swipe gesture, not a press-and-hold.
-        const u64 PLUS_HOLD_NS = (u64)self->settings.buttonMoveDelayMs * 1'000'000ULL;
-
-        // HID setup - same as Micro's touch poll thread: allow P1 + Handheld.
-        const HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
-        hidSetSupportedNpadIdType(id_list, 2);
-        padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
-        PadState pad_p1;
-        PadState pad_handheld;
-        padInitialize(&pad_p1,       HidNpadIdType_No1);
-        padInitialize(&pad_handheld, HidNpadIdType_Handheld);
-
-        u64  plusHoldStart        = 0;
-
+        static constexpr u64 POLL_NS = 32'000'000ULL;   // 32 ms sleep / exit check
+        SwipePoll s;
         do {
             // Sleep gate: swipe and button input are impossible while the
-            // system is sleeping and the display is off. Block here until
-            // wake; the while condition checks fullSwipeExitEvent on resume
+            // system is sleeping and the display is off.  Block here until
+            // wake; the while condition checks the exit event on resume
             // so shutdown during sleep still exits cleanly within one POLL_NS.
             if (tsl::hlp::waitWhileSleeping(POLL_NS)) continue;
-
-            const u64 nowNs = armTicksToNs(armGetSystemTick());
-
-            // -- Plus-hold focus mode ------------------------------------------
-            padUpdate(&pad_p1);
-            padUpdate(&pad_handheld);
-            const u64 keysHeld = padGetButtons(&pad_p1) | padGetButtons(&pad_handheld);
-            const bool plusOnly = (keysHeld & KEY_PLUS) && !(keysHeld & ~KEY_PLUS & ALL_KEYS_MASK);
-
-            if (plusOnly) {
-                if (plusHoldStart == 0) plusHoldStart = nowNs;
-                if (!self->plusFocusActive.load(std::memory_order_acquire) &&
-                    (nowNs - plusHoldStart) >= PLUS_HOLD_NS) {
-                    // Hold threshold reached - activate focus mode and stop the
-                    // frame limiter so handleInput can render at full speed.
-                    self->plusFocusActive.store(true, std::memory_order_release);
-                    if (isRendering) {
-                        isRendering = false;
-                        leventSignal(&renderingStopEvent);
-                    }
-                    triggerOnFeedback();
-                }
-            } else {
-                if (self->plusFocusActive.load(std::memory_order_acquire)) {
-                    // Plus released while focus mode was active - deactivate.
-                    self->plusFocusActive.store(false, std::memory_order_release);
-                    triggerOffFeedback(true);
-                }
-                plusHoldStart = 0;
-            }
-
+            swipePollStep(self, s);
         } while (!leventWait(&fullSwipeExitEvent, POLL_NS));
     }
 
@@ -577,14 +583,16 @@ public:
         // Start swipe-to-flip poll thread.
         // leventClear ensures the exit event starts non-signalled before threadStart.
         leventClear(&fullSwipeExitEvent);
-        threadCreate(&swipePollThread, swipePollFunc, this, nullptr, 0x1000, 0x2c, -2);
-        threadStart(&swipePollThread);
+        swipePollStarted = hudtouch::startPoll(
+            &swipePollThread, threadCreate(&swipePollThread, swipePollFunc, this, nullptr, 0x1000, 0x2c, -2), "full");
     }
     ~FullOverlay() {
         fullPanelHidden = false;
         leventSignal(&fullSwipeExitEvent);
-        threadWaitForExit(&swipePollThread);
-        threadClose(&swipePollThread);
+        if (swipePollStarted) {
+            threadWaitForExit(&swipePollThread);
+            threadClose(&swipePollThread);
+        }
         CloseThreads();
         fixForeground = true;
         ult::useRightAlignment = originalUseRightAlignment;
@@ -1310,6 +1318,8 @@ public:
 
 
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override {
+        // Поток опроса не создался — тот же опрос отсюда, каждый кадр.
+        if (!swipePollStarted) swipePollStep(this, swipeFallback);
         // Minus collapses only the Full dashboard. The process, telemetry
         // threads, transparent canvas and pinned cards all stay alive.
         if ((keysDown & KEY_MINUS) && !(keysHeld & ~KEY_MINUS & ALL_KEYS_MASK)) {

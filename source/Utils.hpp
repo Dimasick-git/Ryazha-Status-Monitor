@@ -61,19 +61,116 @@ inline void publish(int x, int y, int w, int h) {
 // Поток опроса касаний, в миг касания: палец на HUD и не в окне оверлея или панели sys-quick.
 inline bool pressOnHud(int x, int y) {
     constexpr int Pad = 8;
-    bool on = drawn.load(std::memory_order_acquire) &&
-              x >= left.load(std::memory_order_relaxed) - Pad && x <= right.load(std::memory_order_relaxed) + Pad &&
-              y >= top.load(std::memory_order_relaxed) - Pad && y <= bottom.load(std::memory_order_relaxed) + Pad;
+    const bool isDrawn = drawn.load(std::memory_order_acquire);
+    const int l = left.load(std::memory_order_relaxed), t = top.load(std::memory_order_relaxed);
+    const int r = right.load(std::memory_order_relaxed), b = bottom.load(std::memory_order_relaxed);
+    bool on = isDrawn && x >= l - Pad && x <= r + Pad && y >= t - Pad && y <= b + Pad;
+    bool otherWindow = false;
     if (on) {
         tsl::dock::readOther();
-        if (tsl::dock::insideOther(x)) on = false;
+        otherWindow = tsl::dock::insideOther(x);
+        if (otherWindow) on = false;
     }
+    // Первые касания процесса — в журнал окон (при log.flag): где палец, где HUD, чьё касание.
+    static std::atomic<int> logged{0};
+    if (logged.fetch_add(1, std::memory_order_relaxed) < 12)
+        tsl::dock::log("HUD touch at %d,%d: %s (HUD %d,%d-%d,%d%s)", x, y,
+                       on ? "on the HUD" : otherWindow ? "another window there" : "outside the HUD", l, t, r, b,
+                       isDrawn ? "" : ", not drawn yet");
     owned.store(on, std::memory_order_release);
     return on;
 }
 
 // Палец отпущен.
 inline void release() { owned.store(false, std::memory_order_release); }
+
+// Поток опроса режима HUD запущен? Нет — причина в журнал окон, а опрос идёт из главного потока (InputPoll).
+inline bool startPoll(Thread* thread, Result created, const char* mode) {
+    Result rc = created;
+    if (R_SUCCEEDED(rc)) rc = threadStart(thread);
+    if (R_SUCCEEDED(rc)) return true;
+    if (R_SUCCEEDED(created)) threadClose(thread);
+    tsl::dock::log("status monitor %s: input poll thread did not start (0x%x): touch and buttons polled in the frame loop", mode,
+                   static_cast<unsigned>(rc));
+    return false;
+}
+
+// Опрос касаний и кнопок режима HUD — то же, что делает его поток опроса раз в 32 мс: касание по самому HUD (решается в
+// миг касания), удержание до переноса, удержание Plus, кадры без ограничителя на время ввода. Нужен, когда поток не
+// создался: 04.12 HUD из правого окна меню HOME (второй загрузчик) не брал касаний вовсе — поток опроса создаётся
+// последним, после семи потоков данных, а потоки всех процессов группы апплетов (меню HOME, sys-quick, оба загрузчика)
+// — из одного запаса ядра. Тогда этот опрос зовёт handleInput, каждый кадр. Возвращает кнопки обоих контроллеров
+// (секундомер Mini).
+struct InputPoll {
+    PadState p1{}, handheld{};
+    bool ready = false, wasTouching = false, sequenceValid = false, resetOnce = true;
+    u64 touchHoldStart = 0, plusHoldStart = 0;
+
+    template <typename Buttons>
+    u64 step(Buttons& buttons, u64 touchHoldNs, u64 plusHoldNs) {
+        if (!ready) {
+            const HidNpadIdType ids[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
+            hidSetSupportedNpadIdType(ids, 2);
+            padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+            padInitialize(&p1, HidNpadIdType_No1);
+            padInitialize(&handheld, HidNpadIdType_Handheld);
+            ready = true;
+        }
+        bool inputDetected = false;
+        const u64 now = armTicksToNs(armGetSystemTick());
+        HidTouchScreenState state = {};
+        if (hidGetTouchScreenStates(&state, 1) && state.count > 0) {
+            const bool inBounds = wasTouching ? sequenceValid
+                                              : pressOnHud(static_cast<int>(state.touches[0].x),
+                                                           static_cast<int>(state.touches[0].y));
+            if (!wasTouching) sequenceValid = inBounds;
+            wasTouching = true;
+            if (inBounds && sequenceValid) {
+                if (buttons.touchDragActive.load(std::memory_order_acquire)) {
+                    inputDetected = true;
+                } else {
+                    if (touchHoldStart == 0) touchHoldStart = now;
+                    if (now - touchHoldStart >= touchHoldNs) {
+                        inputDetected = true;
+                        buttons.touchDragActive.exchange(true, std::memory_order_acq_rel);
+                    }
+                }
+            } else {
+                touchHoldStart = 0;
+                buttons.touchDragActive.exchange(false, std::memory_order_acq_rel);
+            }
+        } else {
+            touchHoldStart = 0;
+            wasTouching = false;
+            sequenceValid = false;
+            release();
+            buttons.touchDragActive.exchange(false, std::memory_order_acq_rel);
+        }
+        padUpdate(&p1);
+        padUpdate(&handheld);
+        const u64 keysHeld = padGetButtons(&p1) | padGetButtons(&handheld);
+        if ((keysHeld & KEY_PLUS) && !(keysHeld & ~KEY_PLUS & ALL_KEYS_MASK)) {
+            if (plusHoldStart == 0) plusHoldStart = now;
+            if (now - plusHoldStart >= plusHoldNs) {
+                inputDetected = true;
+                buttons.plusDragActive.exchange(true, std::memory_order_acq_rel);
+            }
+        } else {
+            plusHoldStart = 0;
+            buttons.plusDragActive.exchange(false, std::memory_order_acq_rel);
+        }
+        if (inputDetected) {
+            if (resetOnce && isRendering) {
+                isRendering = false;
+                leventSignal(&renderingStopEvent);
+                resetOnce = false;
+            }
+        } else {
+            resetOnce = true;
+        }
+        return keysHeld;
+    }
+};
 }  // namespace hudtouch
 
 // rgltr_services.cpp (no changes needed here—just compile it once)
@@ -2274,18 +2371,23 @@ void StartThreads() {
     // Clear the thread exit event for new threads
     leventClear(&threadexit);
 
-    threadCreate(&t0, CheckCore, &idletick0, NULL, 0x1000, 0x10, 0);
-    threadCreate(&t1, CheckCore, &idletick1, NULL, 0x1000, 0x10, 1);
-    threadCreate(&t2, CheckCore, &idletick2, NULL, 0x1000, 0x10, 2);
-    threadCreate(&t3, CheckCore, &idletick3, NULL, 0x1000, 0x10, 3);
+    // Не создался поток данных (запас потоков группы апплетов — общий у меню HOME, sys-quick и обоих загрузчиков) —
+    // в журнал окон: его значения на экране тогда стоят.
+    const auto logThread = [](const char* what, Result rc) {
+        if (R_FAILED(rc)) tsl::dock::log("status monitor: thread %s did not start (0x%x)", what, static_cast<unsigned>(rc));
+    };
+    logThread("cpu core 0", threadCreate(&t0, CheckCore, &idletick0, NULL, 0x1000, 0x10, 0));
+    logThread("cpu core 1", threadCreate(&t1, CheckCore, &idletick1, NULL, 0x1000, 0x10, 1));
+    logThread("cpu core 2", threadCreate(&t2, CheckCore, &idletick2, NULL, 0x1000, 0x10, 2));
+    logThread("cpu core 3", threadCreate(&t3, CheckCore, &idletick3, NULL, 0x1000, 0x10, 3));
 
     //threadCreate(&t0, CheckCore, &coreIds[0], NULL, 0x1000, 0x10, 0);
     //threadCreate(&t1, CheckCore, &coreIds[1], NULL, 0x1000, 0x10, 1);
     //threadCreate(&t2, CheckCore, &coreIds[2], NULL, 0x1000, 0x10, 2);
     //threadCreate(&t3, CheckCore, &coreIds[3], NULL, 0x1000, 0x10, 3);
-    threadCreate(&t4, Misc, NULL, NULL, 0x4000, 0x3F, -2);
-    threadCreate(&t5, gpuLoadThread, NULL, NULL, 0x1000, 0x3F, -2);
-    threadCreate(&t7, BatteryChecker, NULL, NULL, 0x4000, 0x3F, -2);
+    logThread("misc", threadCreate(&t4, Misc, NULL, NULL, 0x4000, 0x3F, -2));
+    logThread("gpu load", threadCreate(&t5, gpuLoadThread, NULL, NULL, 0x1000, 0x3F, -2));
+    logThread("battery", threadCreate(&t7, BatteryChecker, NULL, NULL, 0x4000, 0x3F, -2));
 
     threadStart(&t0);
     threadStart(&t1);

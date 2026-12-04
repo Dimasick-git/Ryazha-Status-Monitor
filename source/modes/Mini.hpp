@@ -101,6 +101,8 @@ private:
     } buttonState;
 
     Thread touchPollThread;
+    bool touchPollStarted = false;          // поток опроса создан и запущен
+    hudtouch::InputPoll touchFallback;      // не создался — опрос из handleInput
     std::atomic<bool> touchPollRunning{false};
 
     Thread graphSampleThread;
@@ -447,7 +449,7 @@ public:
 
         // Start touch polling thread for instant response at low FPS
         touchPollRunning.store(true, std::memory_order_release);
-        threadCreate(&touchPollThread, [](void* arg) -> void {
+        const Result touchPollRc = threadCreate(&touchPollThread, [](void* arg) -> void {
             MiniOverlay* overlay = static_cast<MiniOverlay*>(arg);
             
             // Allow only Player 1 and handheld mode
@@ -593,7 +595,7 @@ public:
                 svcSleepThread(32000000ULL); // 32ms polling
             }
         }, this, NULL, 0x1000, 0x2B, -2);
-        threadStart(&touchPollThread);
+        touchPollStarted = hudtouch::startPoll(&touchPollThread, touchPollRc, "mini");
 
         // Graph sampling thread - runs at a fixed ~10 Hz so the FPS graph
         // fills at a consistent real-time rate regardless of the overlay's
@@ -645,8 +647,10 @@ public:
     ~MiniOverlay() {
         // Stop touch polling thread
         touchPollRunning.store(false, std::memory_order_release);
-        threadWaitForExit(&touchPollThread);
-        threadClose(&touchPollThread);
+        if (touchPollStarted) {
+            threadWaitForExit(&touchPollThread);
+            threadClose(&touchPollThread);
+        }
 
         // Stop graph sampling thread
         if (graphSampleRunning.exchange(false, std::memory_order_acq_rel)) {
@@ -5046,6 +5050,12 @@ public:
     }
                 
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override {
+        // Поток опроса не создался — тот же опрос отсюда, каждый кадр (иначе HUD не берёт ни касание, ни Plus).
+        if (!touchPollStarted) {
+            const u64 fallbackKeys = touchFallback.step(buttonState, (u64)settings.touchMoveDelayMs * 1'000'000ULL,
+                                                        (u64)settings.buttonMoveDelayMs * 1'000'000ULL);
+            swPollInput(fallbackKeys, armTicksToNs(armGetSystemTick()));
+        }
         // Static variables to maintain drag state between function calls
         static bool oldTouchDetected = false;
         static bool oldPlusHeld = false;

@@ -25,6 +25,8 @@ private:
     } buttonState;
 
     Thread touchPollThread;
+    bool touchPollStarted = false;          // поток опроса создан и запущен
+    hudtouch::InputPoll touchFallback;      // не создался — опрос из handleInput
     std::atomic<bool> touchPollRunning{false};
 
     std::atomic<bool> inputDetected{false};
@@ -60,7 +62,7 @@ public:
 
         // Start touch polling thread for instant response at low FPS
         touchPollRunning.store(true, std::memory_order_release);
-        threadCreate(&touchPollThread, [](void* arg) -> void {
+        const Result touchPollRc = threadCreate(&touchPollThread, [](void* arg) -> void {
             ResolutionsOverlay* overlay = static_cast<ResolutionsOverlay*>(arg);
             
             // Allow only Player 1 and handheld mode
@@ -196,14 +198,16 @@ public:
                 svcSleepThread(16000000ULL*2); // 16ms polling
             }
         }, this, NULL, 0x1000, 0x2B, -2);
-        threadStart(&touchPollThread);
+        touchPollStarted = hudtouch::startPoll(&touchPollThread, touchPollRc, "resolutions");
     }
 
     ~ResolutionsOverlay() {
         // Stop touch polling thread
         touchPollRunning.store(false, std::memory_order_release);
-        threadWaitForExit(&touchPollThread);
-        threadClose(&touchPollThread);
+        if (touchPollStarted) {
+            threadWaitForExit(&touchPollThread);
+            threadClose(&touchPollThread);
+        }
 
         EndFPSCounterThread();
         TeslaFPS = 60;
@@ -456,6 +460,12 @@ public:
     }
 
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override {
+        // Поток опроса не создался — тот же опрос отсюда, каждый кадр (иначе HUD не берёт ни касание, ни Plus).
+        if (!touchPollStarted) {
+            const u64 fallbackKeys = touchFallback.step(buttonState, (u64)settings.touchMoveDelayMs * 1'000'000ULL,
+                                                        (u64)settings.buttonMoveDelayMs * 1'000'000ULL);
+            (void)fallbackKeys;
+        }
         // Static variables to maintain drag state between function calls
         static bool oldTouchDetected = false;
         static bool oldPlusHeld = false;

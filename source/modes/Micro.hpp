@@ -118,6 +118,7 @@ private:
     // the VI layer moves before the buffer has been redrawn.
     bool pendingLayerPos = false;
     Thread swipePollThread;
+    bool swipePollStarted = false;   // поток опроса создан и запущен (иначе — в журнал окон)
 
     // ── Stop Watch ────────────────────────────────────────────────────────────
     // Temporary (never persisted): turns the DTC datetime cell into an elapsed
@@ -373,142 +374,144 @@ private:
     // Plus-hold focus mode: sets plusFocusActive after a configurable hold
     // ("Button Move Delay", default 1000 ms); cleared on release.
     // While active, handleInput switches to focusBackgroundColor and handles joystick flips.
-    static void swipePollFunc(void* arg) {
-        auto* self = static_cast<MicroOverlay*>(arg);
+    // Опрос потока режима: поток зовёт шаг раз в 32 мс; не создался поток (общий запас потоков группы апплетов — у окна
+    // справа в меню HOME он кончался, 04.12) — тот же шаг зовёт handleInput, каждый кадр.
+    struct SwipePoll {
+        PadState pad_p1{}, pad_handheld{};
+        HidTouchScreenState state{};
+        bool ready = false, touching = false, startedOnBar = false;
+        int initialY = 0;
+        u64 touchStartNs = 0, plusHoldStart = 0;
+    };
+    SwipePoll swipeFallback;   // состояние опроса из handleInput (поток не создался)
 
-        static constexpr u64 POLL_NS              = 32'000'000ULL;   // 32 ms sleep / exit check
+    static void swipePollStep(MicroOverlay* self, SwipePoll& s) {
         static constexpr u64 SWIPE_WINDOW_NS      = 150'000'000ULL;  // 150 ms gesture window
         static constexpr int SWIPE_DIST_PX        = 84;              // framebuffer pixels
         // Plus-hold threshold is user-configurable ("Button Move Delay").
-        // settings is fully populated by GetConfigSettings() in the constructor,
-        // which runs before this thread is created, so reading it here is safe.
-        // Note: there is no touch_move_delay for this mode — touch repositioning
-        // is a swipe gesture, not a press-and-hold.
         const u64 PLUS_HOLD_NS = (u64)self->settings.buttonMoveDelayMs * 1'000'000ULL;
+        if (!s.ready) {
+            // HID setup — same as Mini's touch poll thread: allow P1 + Handheld.
+            const HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
+            hidSetSupportedNpadIdType(id_list, 2);
+            padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
+            padInitialize(&s.pad_p1,       HidNpadIdType_No1);
+            padInitialize(&s.pad_handheld, HidNpadIdType_Handheld);
+            s.ready = true;
+        }
 
-        // HID setup — same as Mini's touch poll thread: allow P1 + Handheld.
-        const HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
-        hidSetSupportedNpadIdType(id_list, 2);
-        padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
-        PadState pad_p1;
-        PadState pad_handheld;
-        padInitialize(&pad_p1,       HidNpadIdType_No1);
-        padInitialize(&pad_handheld, HidNpadIdType_Handheld);
+        const u64 nowNs = armTicksToNs(armGetSystemTick());
 
-        HidTouchScreenState state = {0};
-        bool touching             = false;
-        int  initialY             = 0;
-        bool startedOnBar         = false;   // палец лёг на полосу (не в окне оверлея или панели sys-quick)
-        u64  touchStartNs         = 0;
-        u64  plusHoldStart        = 0;
+        // ── Touch-swipe-to-flip ───────────────────────────────────────────
+        if (hidGetTouchScreenStates(&s.state, 1) && s.state.count > 0) {
+            const int ty = static_cast<int>(s.state.touches[0].y);
 
+            if (!s.touching) {
+                // Finger just placed — record origin
+                s.touching     = true;
+                s.initialY     = ty;
+                s.touchStartNs = nowNs;
+                // Свайп переворота — только с самой полосы и не в окне оверлея или панели sys-quick на её месте: раньше
+                // хватало начать в 32 px от края экрана, и свайп по меню игры или окну рядом переворачивал полосу.
+                s.startedOnBar = hudtouch::pressOnHud(static_cast<int>(s.state.touches[0].x), ty);
+            } else if (!self->swipeFlipPending.load(std::memory_order_acquire)) {
+                // Gesture in progress, no flip queued yet — check thresholds
+                const u64 elapsed = nowNs - s.touchStartNs;
+                if (elapsed <= SWIPE_WINDOW_NS) {
+                    const int  deltaY   = ty - s.initialY;
+                    const bool atTop    = !self->settings.setPosBottom;
+                    const bool atBottom =  self->settings.setPosBottom;
+                    if (s.startedOnBar &&
+                        ((atTop    && deltaY >=  SWIPE_DIST_PX) ||
+                         (atBottom && deltaY <= -SWIPE_DIST_PX))) {
+                        if (isRendering) {
+                            isRendering = false;
+                            leventSignal(&renderingStopEvent);
+                        }
+                        self->swipeFlipPending.store(true, std::memory_order_release);
+                        triggerMoveFeedback();
+                    }
+                }
+            }
+        } else {
+            // No touch — reset so the next finger-down starts a fresh gesture
+            if (s.touching) hudtouch::release();
+            s.touching = false;
+        }
+
+        // ── Plus-hold focus mode ──────────────────────────────────────────
+        padUpdate(&s.pad_p1);
+        padUpdate(&s.pad_handheld);
+        const u64 keysHeld = padGetButtons(&s.pad_p1) | padGetButtons(&s.pad_handheld);
+        const bool plusOnly = (keysHeld & KEY_PLUS) && !(keysHeld & ~KEY_PLUS & ALL_KEYS_MASK);
+
+        if (plusOnly) {
+            if (s.plusHoldStart == 0) s.plusHoldStart = nowNs;
+            if (!self->plusFocusActive.load(std::memory_order_acquire) &&
+                (nowNs - s.plusHoldStart) >= PLUS_HOLD_NS) {
+                // Hold threshold reached — activate focus mode and stop the
+                // frame limiter so handleInput can render at full speed.
+                self->plusFocusActive.store(true, std::memory_order_release);
+                if (isRendering) {
+                    isRendering = false;
+                    leventSignal(&renderingStopEvent);
+                }
+                triggerOnFeedback();
+            }
+        } else {
+            if (self->plusFocusActive.load(std::memory_order_acquire)) {
+                // Plus released while focus mode was active — deactivate.
+                self->plusFocusActive.store(false, std::memory_order_release);
+                triggerOffFeedback(true);
+            }
+            s.plusHoldStart = 0;
+        }
+
+        // ── Stop Watch input ──────────────────────────────────────────────
+        // ZL+L toggles/resets, ZR+R starts/stops. Handled here (not in
+        // handleInput) so the frame limiter can never drop a press.
+        self->swPollInput(keysHeld, nowNs);
+
+        // ── Underscan-change layer-position correction ────────────────────
+        // When underscan engages/changes while Micro is open, tesla.hpp's
+        // background poller calls updateLayerSize() which expands
+        // cfg::LayerHeight.  For setPosBottom=true the layer Y must be
+        // recomputed to stay flush with the bottom of the TV's visible area.
+        // Top alignment is always Y=0 and needs no correction.
+        //
+        // After updateLayerSize(), cfg::LayerHeight already includes the
+        // underscan expansion, so:
+        //   layerY = 1080 - cfg::LayerHeight
+        // is the correct bottom-aligned position in both 1080p (1:1 VI scale)
+        // and limited-memory 1280-wide (1.5× VI scale) modes — the scale is
+        // already baked into cfg::LayerHeight by updateLayerSize().
+        if (self->settings.setPosBottom) {
+            static auto lastUnderscanPixels = std::make_pair(0, 0);
+            if (lastUnderscanPixels != tsl::impl::currentUnderscanPixels) {
+                // Single call — no loop. Micro is always edge-pinned (Y=0 or
+                // Y=1080-LayerH), so one updateLayerSize() + one setLayerPos()
+                // is the complete correction. A second call would produce a
+                // transitional frame between the two passes, causing flicker.
+                tsl::gfx::Renderer::get().updateLayerSize();
+                const uint32_t layerH = static_cast<uint32_t>(tsl::cfg::LayerHeight);
+                const uint32_t layerY = (layerH < 1080u) ? (1080u - layerH) : 0u;
+                tsl::gfx::Renderer::get().setLayerPos(0u, layerY);
+                lastUnderscanPixels = tsl::impl::currentUnderscanPixels;
+            }
+        }
+    }
+
+    static void swipePollFunc(void* arg) {
+        auto* self = static_cast<MicroOverlay*>(arg);
+        static constexpr u64 POLL_NS = 32'000'000ULL;   // 32 ms sleep / exit check
+        SwipePoll s;
         do {
             // Sleep gate: swipe and button input are impossible while the
             // system is sleeping and the display is off.  Block here until
-            // wake; the while condition checks microSwipeExitEvent on resume
+            // wake; the while condition checks the exit event on resume
             // so shutdown during sleep still exits cleanly within one POLL_NS.
             if (tsl::hlp::waitWhileSleeping(POLL_NS)) continue;
-
-            const u64 nowNs = armTicksToNs(armGetSystemTick());
-
-            // ── Touch-swipe-to-flip ───────────────────────────────────────────
-            if (hidGetTouchScreenStates(&state, 1) && state.count > 0) {
-                const int ty = static_cast<int>(state.touches[0].y);
-
-                if (!touching) {
-                    // Finger just placed — record origin
-                    touching     = true;
-                    initialY     = ty;
-                    touchStartNs = nowNs;
-                    // Свайп переворота — только с самой полосы и не в окне оверлея или панели sys-quick на её месте: раньше
-                    // хватало начать в 32 px от края экрана, и свайп по меню игры или окну рядом переворачивал полосу.
-                    startedOnBar = hudtouch::pressOnHud(static_cast<int>(state.touches[0].x), ty);
-                } else if (!self->swipeFlipPending.load(std::memory_order_acquire)) {
-                    // Gesture in progress, no flip queued yet — check thresholds
-                    const u64 elapsed = nowNs - touchStartNs;
-                    if (elapsed <= SWIPE_WINDOW_NS) {
-                        const int  deltaY   = ty - initialY;
-                        const bool atTop    = !self->settings.setPosBottom;
-                        const bool atBottom =  self->settings.setPosBottom;
-                        if (startedOnBar &&
-                            ((atTop    && deltaY >=  SWIPE_DIST_PX) ||
-                             (atBottom && deltaY <= -SWIPE_DIST_PX))) {
-                            if (isRendering) {
-                                isRendering = false;
-                                leventSignal(&renderingStopEvent);
-                            }
-                            self->swipeFlipPending.store(true, std::memory_order_release);
-                            triggerMoveFeedback();
-                        }
-                    }
-                }
-            } else {
-                // No touch — reset so the next finger-down starts a fresh gesture
-                if (touching) hudtouch::release();
-                touching = false;
-            }
-
-            // ── Plus-hold focus mode ──────────────────────────────────────────
-            padUpdate(&pad_p1);
-            padUpdate(&pad_handheld);
-            const u64 keysHeld = padGetButtons(&pad_p1) | padGetButtons(&pad_handheld);
-            const bool plusOnly = (keysHeld & KEY_PLUS) && !(keysHeld & ~KEY_PLUS & ALL_KEYS_MASK);
-
-            if (plusOnly) {
-                if (plusHoldStart == 0) plusHoldStart = nowNs;
-                if (!self->plusFocusActive.load(std::memory_order_acquire) &&
-                    (nowNs - plusHoldStart) >= PLUS_HOLD_NS) {
-                    // Hold threshold reached — activate focus mode and stop the
-                    // frame limiter so handleInput can render at full speed.
-                    self->plusFocusActive.store(true, std::memory_order_release);
-                    if (isRendering) {
-                        isRendering = false;
-                        leventSignal(&renderingStopEvent);
-                    }
-                    triggerOnFeedback();
-                }
-            } else {
-                if (self->plusFocusActive.load(std::memory_order_acquire)) {
-                    // Plus released while focus mode was active — deactivate.
-                    self->plusFocusActive.store(false, std::memory_order_release);
-                    triggerOffFeedback(true);
-                }
-                plusHoldStart = 0;
-            }
-
-            // ── Stop Watch input ──────────────────────────────────────────────
-            // ZL+L toggles/resets, ZR+R starts/stops. Handled here (not in
-            // handleInput) so the frame limiter can never drop a press.
-            self->swPollInput(keysHeld, nowNs);
-
-            // ── Underscan-change layer-position correction ────────────────────
-            // When underscan engages/changes while Micro is open, tesla.hpp's
-            // background poller calls updateLayerSize() which expands
-            // cfg::LayerHeight.  For setPosBottom=true the layer Y must be
-            // recomputed to stay flush with the bottom of the TV's visible area.
-            // Top alignment is always Y=0 and needs no correction.
-            //
-            // After updateLayerSize(), cfg::LayerHeight already includes the
-            // underscan expansion, so:
-            //   layerY = 1080 - cfg::LayerHeight
-            // is the correct bottom-aligned position in both 1080p (1:1 VI scale)
-            // and limited-memory 1280-wide (1.5× VI scale) modes — the scale is
-            // already baked into cfg::LayerHeight by updateLayerSize().
-            if (self->settings.setPosBottom) {
-                static auto lastUnderscanPixels = std::make_pair(0, 0);
-                if (lastUnderscanPixels != tsl::impl::currentUnderscanPixels) {
-                    // Single call — no loop. Micro is always edge-pinned (Y=0 or
-                    // Y=1080-LayerH), so one updateLayerSize() + one setLayerPos()
-                    // is the complete correction. A second call would produce a
-                    // transitional frame between the two passes, causing flicker.
-                    tsl::gfx::Renderer::get().updateLayerSize();
-                    const uint32_t layerH = static_cast<uint32_t>(tsl::cfg::LayerHeight);
-                    const uint32_t layerY = (layerH < 1080u) ? (1080u - layerH) : 0u;
-                    tsl::gfx::Renderer::get().setLayerPos(0u, layerY);
-                    lastUnderscanPixels = tsl::impl::currentUnderscanPixels;
-                }
-            }
-
+            swipePollStep(self, s);
         } while (!leventWait(&microSwipeExitEvent, POLL_NS));
     }
 
@@ -580,8 +583,8 @@ public:
         // Start swipe-to-flip poll thread.
         // leventClear ensures the exit event starts non-signalled before threadStart.
         leventClear(&microSwipeExitEvent);
-        threadCreate(&swipePollThread, swipePollFunc, this, nullptr, 0x1000, 0x2c, -2);
-        threadStart(&swipePollThread);
+        swipePollStarted = hudtouch::startPoll(
+            &swipePollThread, threadCreate(&swipePollThread, swipePollFunc, this, nullptr, 0x1000, 0x2c, -2), "micro");
         
         // Pre-allocate render items vector
         //renderItems.reserve(8);
@@ -652,8 +655,10 @@ public:
     
     ~MicroOverlay() {
         leventSignal(&microSwipeExitEvent);
-        threadWaitForExit(&swipePollThread);
-        threadClose(&swipePollThread);
+        if (swipePollStarted) {
+            threadWaitForExit(&swipePollThread);
+            threadClose(&swipePollThread);
+        }
         CloseThreads();
         fixForeground = true;
         FullMode = true;
@@ -3338,6 +3343,8 @@ public:
     }
     
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override {
+        // Поток опроса не создался — тот же опрос отсюда, каждый кадр.
+        if (!swipePollStarted) swipePollStep(this, swipeFallback);
         // ── Focus-end: re-enable frame limiter one frame after color reverts ──
         // Checked at the TOP of handleInput so there is always at least one full
         // loop() cycle (update → draw → endFrame, no block since isRendering is
