@@ -3,7 +3,7 @@ class MainMenu;
 class com_FPS : public tsl::Gui {
 private:
     char FPSavg_c[8];
-    char FPSHz_c[32] = "-- FPS / 60 Hz";
+    char FPSHz_c[80] = "-- FPS / 60 Hz";
     uint8_t displayRefreshHz = 60;
     FpsCounterSettings settings;
     size_t fontsize = 0;
@@ -525,10 +525,13 @@ public:
             if (displayRefreshHz == 0)
                 displayRefreshHz = 60;
 
+            // Генерация кадров: «60.0 (FG, Игра 30.0)» — кадры на экране и кадры игры.
+            char fg_s[48];
+            fgSuffix(fg_s, sizeof(fg_s), settings.useIntegerFPS);
             if (settings.showRefreshHz) {
-                snprintf(FPSHz_c, sizeof FPSHz_c, "%s FPS / %u Hz", FPSavg_c, displayRefreshHz);
+                snprintf(FPSHz_c, sizeof FPSHz_c, "%s FPS%s / %u Hz", FPSavg_c, fg_s, displayRefreshHz);
             } else {
-                snprintf(FPSHz_c, sizeof FPSHz_c, "%s", FPSavg_c);
+                snprintf(FPSHz_c, sizeof FPSHz_c, "%s%s", FPSavg_c, fg_s);
             }
         }
     

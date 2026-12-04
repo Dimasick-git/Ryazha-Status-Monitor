@@ -62,7 +62,7 @@ private:
     s16 graphYOld = 0;               // previous Y sample position (for line-draw continuity)
     s16 graphY30 = 0;                // Y position of the 30-fps dashed line
     bool graphIsAbove = false;
-    char graphFpsAvg_c[8] = "";      // formatted FPS average string for graph overlay text
+    char graphFpsAvg_c[16] = "";     // formatted FPS average string for graph overlay text (+ " FG")
     // graphRowHeightPx: total height in framebuffer pixels of the FPS_GRAPH row,
     // computed once per layout recalc from graphRefreshRate and displayScale.
     int graphRowHeightPx = 0;
@@ -4880,8 +4880,17 @@ public:
                 // un-stack then snap back" flicker seen as the FPS graph first appears.
                 if (FPSavg != 254.0f) {
                     if (Temp[0]) strcat(Temp, "\n");
-                    char Temp_s[24];
-                    if (settings.useIntegerFPS)
+                    char Temp_s[40];
+                    if (fgActive.load(std::memory_order_acquire)) {
+                        // Генерация кадров: кадры на экране и в скобках кадры игры — «60.0 (FG 30.0)». Ширина Mini
+                        // считается один раз при запуске по шаблонам, поэтому коротко и без min/max.
+                        char fg_s[24];
+                        fgSuffix(fg_s, sizeof(fg_s), settings.useIntegerFPS, true);
+                        if (settings.useIntegerFPS)
+                            snprintf(Temp_s, sizeof(Temp_s), "%d%s", (int)round(FPSavg), fg_s);
+                        else
+                            snprintf(Temp_s, sizeof(Temp_s), "%2.1f%s", FPSavg, fg_s);
+                    } else if (settings.useIntegerFPS)
                         snprintf(Temp_s, sizeof(Temp_s), "%d [%d - %d]", (int)round(FPSavg), (int)round(FPSmin), (int)round(FPSmax));
                     else
                         snprintf(Temp_s, sizeof(Temp_s), "%2.1f [%2.1f - %2.1f]", FPSavg, FPSmin, FPSmax);
@@ -4896,6 +4905,7 @@ public:
                     const uint8_t srr = *(uint8_t*)((uintptr_t)shmemGetAddr(&_sharedmemory) + 1);
                     if (srr) graphRefreshRate = srr;
                     else     graphRefreshRate = 60;
+                    graphRefreshRate = fgGraphTop(graphRefreshRate);   // генерация: шкала не ниже кадров на экране
 
                     // Format avg string for graph overlay. This is the FPS graph's own number,
                     // so it follows the FPS graph's integer setting (graphSettings.useIntegerFPS,
@@ -4906,6 +4916,8 @@ public:
                             snprintf(graphFpsAvg_c, sizeof(graphFpsAvg_c), "%d", (int)round(FPSavg));
                         else
                             snprintf(graphFpsAvg_c, sizeof(graphFpsAvg_c), "%.1f", FPSavg);
+                        if (fgActive.load(std::memory_order_acquire))   // кадры на экране — с генерацией
+                            strncat(graphFpsAvg_c, " FG", sizeof(graphFpsAvg_c) - strlen(graphFpsAvg_c) - 1);
                         // Ring-buffer is populated by graphSampleThread at 10 Hz,
                         // independent of the overlay display refresh rate.
                     } else {

@@ -3287,6 +3287,12 @@ public:
             snprintf(FPS_var_compressed_c, sizeof FPS_var_compressed_c, "%d", (int)round(useOldFPSavg ? FPSavg_old : FPSavg));
         else
             snprintf(FPS_var_compressed_c, sizeof FPS_var_compressed_c, "%2.1f", useOldFPSavg ? FPSavg_old : FPSavg);
+        {
+            // Генерация кадров: «60.0 (FG 30.0)» — кадры на экране и кадры игры.
+            char fg_s[24];
+            fgSuffix(fg_s, sizeof(fg_s), settings.useIntegerFPS, true);
+            strncat(FPS_var_compressed_c, fg_s, sizeof(FPS_var_compressed_c) - strlen(FPS_var_compressed_c) - 1);
+        }
 
 
         // Read Speed

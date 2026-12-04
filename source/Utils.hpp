@@ -671,6 +671,133 @@ inline int safeTemperatureMilliInt(int64_t value) {
 
 SharedMemory _sharedmemory = {};
 std::atomic<bool> SharedMemoryUsed{false};
+
+// Генерация кадров (FSR, 04.12): ядро FSR в игре кладёт в общую память SaltyNX блок «FSRF» — кадры игры и кадры на
+// экране (игра + сгенерированные). С генерацией главная цифра монитора — кадры на экране, их же рисуют графики (шкала —
+// до частоты экрана, без потолка 30), рядом пометка «FG» и кадры игры. Без генерации всё как было — по NX-FPS.
+// Формат согласован с Веткой 1(FSR) 04.12: 24 байта, всё по 4 байта (распределитель SaltyNX даёт смещения кратно 4),
+// время записи — мс в 32 битах (атомарно). NX-FPS при генерации считает только кадры игры: вставленные кадры ядро
+// показывает внутри того же перехвата показа, а NX-FPS считает один раз на вызов игры.
+struct FsrFgBlock {
+    uint32_t magic;          // "FSRF"
+    uint8_t version;         // 1
+    uint8_t active;          // 1 — такт держит вставку и кадры вставляются
+    uint8_t show;            // сколько развёрток держится вставленный кадр (1 — окно 30 к/с, 2-3 — редкие кадры); 0 — нет
+    uint8_t reserved;
+    float gameFps;           // кадров игры в секунду, ~за 1 с
+    float displayFps;        // кадров на экран в секунду (игра + вставленные), ~за 1 с; на редких кадрах ~2x игры
+    uint32_t gameFrames;     // кадров игры с начала
+    uint32_t tickMs;         // armGetSystemTick() / 19200 последней записи: мс, 32 бита
+} NX_PACKED;
+static_assert(sizeof(FsrFgBlock) == 24, "FsrFgBlock: 24 байта, как у ядра FSR");
+constexpr uint32_t FsrFgMagic = 0x46525346;   // "FSRF"
+constexpr uint32_t FsrFgStaleMs = 1500;       // запись старше — генерации нет
+
+inline FsrFgBlock* FsrFg = nullptr;
+inline std::atomic<bool> fgActive{false};
+inline float fgGameFps = 0.0f;      // кадры игры при генерации — для пометки
+inline float fgDisplayFps = 0.0f;   // кадры на экране при генерации
+
+// Блок «FSRF» в общей памяти SaltyNX: магия на 4-байтной границе, версия и флаг в своих пределах (строка журнала FSR с
+// текстом «FSRF» блоком не считается).
+inline FsrFgBlock* searchFgBlock() {
+    if (!SharedMemoryUsed) return nullptr;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(shmemGetAddr(&_sharedmemory));
+    if (!base) return nullptr;
+    for (uintptr_t off = 0; off + sizeof(FsrFgBlock) <= 0x1000; off += 4) {
+        FsrFgBlock v;
+        std::memcpy(&v, reinterpret_cast<const void*>(base + off), sizeof(v));
+        if (v.magic == FsrFgMagic && v.version >= 1 && v.version < 16 && v.active <= 1 && v.show <= 8)
+            return reinterpret_cast<FsrFgBlock*>(base + off);
+    }
+    return nullptr;
+}
+
+// Идёт ли генерация: блок ищется раз в секунду, пока его нет; запись свежая (не старше 1,5 с) и active.
+inline bool readFg(float& display, float& game) {
+    static u64 lastSearch = 0;
+    const u64 now = armGetSystemTick();
+    if (!FsrFg) {
+        if (lastSearch && armTicksToNs(now - lastSearch) < 1'000'000'000ULL) return false;
+        lastSearch = now;
+        FsrFg = searchFgBlock();
+        if (!FsrFg) return false;
+    }
+    FsrFgBlock v;
+    std::memcpy(&v, FsrFg, sizeof(v));
+    if (v.magic != FsrFgMagic) {   // блок пропал: память переписана
+        FsrFg = nullptr;
+        return false;
+    }
+    // Свежесть в мс по 32 битам: разность беззнаковая, переполнение счётчика не мешает.
+    const uint32_t nowMs = static_cast<uint32_t>(now / 19200);
+    if (!v.active || static_cast<uint32_t>(nowMs - v.tickMs) >= FsrFgStaleMs) return false;
+    if (!(v.displayFps > 0.0f && v.displayFps < 1000.0f) || !(v.gameFps >= 0.0f && v.gameFps < 1000.0f)) return false;
+    display = v.displayFps;
+    game = v.gameFps;
+    return true;
+}
+
+// С генерацией FPS, FPSavg_old и FPSavg (до сглаживания) — кадры на экране, а не кадры NX-FPS. Генерация включилась или
+// выключилась — сглаживание и min/max с начала, чтобы кадры игры и экрана не смешивались.
+inline void fgOverride() {
+    float display = 0.0f, game = 0.0f;
+    const bool on = readFg(display, game);
+    if (on) {
+        fgDisplayFps = display;
+        fgGameFps = game;
+        FPS = static_cast<uint32_t>(std::lround(display));
+        FPSavg_old = display;
+        FPSavg = display;
+    }
+    if (on != fgActive.load(std::memory_order_relaxed)) {
+        emaFps.initialized = false;
+        FPSmin = 254;
+        FPSmax = 0;
+    }
+    fgActive.store(on, std::memory_order_release);
+}
+
+// Игра закрылась: её блок больше не наш.
+inline void fgReset() {
+    FsrFg = nullptr;
+    fgActive.store(false, std::memory_order_release);
+}
+
+// «Игра» на языке оверлея: перевод ключа "Game" из lang/*.json (его грузит Tesla при запуске), иначе по-английски.
+inline const char* fgGameWord() {
+    static std::string word;
+    if (word.empty()) {
+        std::shared_lock<std::shared_mutex> lock(tsl::gfx::s_translationCacheMutex);
+        const auto it = ult::translationCache.find("Game");
+        word = (it != ult::translationCache.end() && !it->second.empty()) ? it->second : "Game";
+    }
+    return word.c_str();
+}
+
+inline void fgGameFpsText(char* out, size_t n, bool integer) {
+    if (integer) snprintf(out, n, "%d", static_cast<int>(std::lround(fgGameFps)));
+    else snprintf(out, n, "%.1f", fgGameFps);
+}
+
+// Пометка генерации к цифре кадров: « (FG, Игра 30.0)», compact — « (FG 30.0)» для узких HUD. Без генерации — пусто.
+inline void fgSuffix(char* out, size_t n, bool integer, bool compact = false) {
+    if (!n) return;
+    out[0] = '\0';
+    if (!fgActive.load(std::memory_order_acquire)) return;
+    char game[16];
+    fgGameFpsText(game, sizeof(game), integer);
+    if (compact) snprintf(out, n, " (FG %s)", game);
+    else snprintf(out, n, " (FG, %s %s)", fgGameWord(), game);
+}
+
+// Верх шкалы графика FPS: частота экрана; при генерации — не ниже кадров на экране (до 240), без потолка 30.
+inline uint8_t fgGraphTop(uint8_t refresh) {
+    if (!fgActive.load(std::memory_order_acquire)) return refresh;
+    const int shown = static_cast<int>(std::lround(fgDisplayFps));
+    if (shown <= refresh + 1) return refresh;    // кадры на экране помещаются в частоту экрана
+    return static_cast<uint8_t>(std::min(240, ((shown + 9) / 10) * 10));
+}
 Handle remoteSharedMemory = 1;
 uint64_t lastFrameNumber = 0;
 
@@ -2135,6 +2262,7 @@ void Misc(void*) {
                 } else {
                     FPSavg = FPSavg_old;
                 }
+                fgOverride();   // генерация кадров FSR: кадры на экране
 
                 lastFrameNumber = NxFps->frameNumber;
                 FPSavg = applyEma(emaFps, FPSavg, emaSettings.fps);
@@ -2147,6 +2275,7 @@ void Misc(void*) {
             FPSavg = 254;
             FPSmin = 254;
             FPSmax = 0;
+            fgReset();
         }
 
         mutexUnlock(&mutex_Misc);
@@ -2585,6 +2714,7 @@ void FPSCounter(void*) {
                 if (FPSavg_old >= (FPS_in-0.25) && FPSavg_old <= (FPS_in+0.25))
                     FPSavg = FPS_in;
                 else FPSavg = FPSavg_old;
+                fgOverride();   // генерация кадров FSR: кадры на экране
                 FPSavg = applyEma(emaFps, FPSavg, emaSettings.fps);
                 lastFrameNumber = NxFps -> frameNumber;
             }
@@ -2592,6 +2722,7 @@ void FPSCounter(void*) {
         else {
             emaFps.initialized = false;
             FPSavg = 254;
+            fgReset();
         }
     } while (!leventWait(&threadexit, timeout_ns));
 }

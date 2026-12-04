@@ -349,8 +349,14 @@ private:
                 break;
             case FocusCard::Game:
                 if (GameRunning) {
-                    std::snprintf(primary, sizeof(primary), "%s FPS", FPS_value_c);
-                    std::snprintf(secondary, sizeof(secondary), "PFPS %s  %s", PFPS_value_c, Resolutions_c);
+                    if (fgActive.load(std::memory_order_acquire)) {
+                        // Генерация кадров: на экране — FPS_value_c, кадры игры — PFPS_value_c.
+                        std::snprintf(primary, sizeof(primary), "%s FPS · FG", FPS_value_c);
+                        std::snprintf(secondary, sizeof(secondary), "%s %s  %s", fgGameWord(), PFPS_value_c, Resolutions_c);
+                    } else {
+                        std::snprintf(primary, sizeof(primary), "%s FPS", FPS_value_c);
+                        std::snprintf(secondary, sizeof(secondary), "PFPS %s  %s", PFPS_value_c, Resolutions_c);
+                    }
                 } else {
                     std::snprintf(primary, sizeof(primary), "%s", "No game");
                 }
@@ -732,9 +738,11 @@ public:
             drawPanel(outerX, gameY, outerW, gameH, "Game");
             if (GameRunning) {
                 if (settings.showFPS) {
-                    renderer->drawString("PFPS", false, outerX + 18, gameY + 50, 10, labelColor);
+                    // Генерация кадров: первый столбец — кадры игры, второй — кадры на экране с пометкой FG.
+                    const bool fg = fgActive.load(std::memory_order_acquire);
+                    renderer->drawString(fg ? fgGameWord() : "PFPS", false, outerX + 18, gameY + 50, 10, labelColor);
                     renderer->drawString(PFPS_value_c, false, outerX + 55, gameY + 53, 22, textColor);
-                    renderer->drawString("FPS", false, outerX + 114, gameY + 50, 10, labelColor);
+                    renderer->drawString(fg ? "FG" : "FPS", false, outerX + 114, gameY + 50, 10, labelColor);
                     renderer->drawString(FPS_value_c, false, outerX + 145, gameY + 53, 22, textColor);
                 }
                 if (settings.showRES && NxFps && SharedMemoryUsed && (NxFps->API >= 1)) {
@@ -880,9 +888,10 @@ public:
                         renderer->drawString(RAM_breakdown_c, false, sx(28), sy(333), sf(15), fText);
                     } else if (focusCard == FocusCard::Game) {
                         if (GameRunning) {
-                            renderer->drawString("PFPS", false, sx(30), sy(102), sf(13), fLabel);
+                            const bool fg = fgActive.load(std::memory_order_acquire);
+                            renderer->drawString(fg ? fgGameWord() : "PFPS", false, sx(30), sy(102), sf(13), fLabel);
                             renderer->drawString(PFPS_value_c, false, sx(30), sy(157), sf(42), fText);
-                            renderer->drawString("FPS", false, sx(168), sy(102), sf(13), fLabel);
+                            renderer->drawString(fg ? "FPS · FG" : "FPS", false, sx(168), sy(102), sf(13), fLabel);
                             renderer->drawString(FPS_value_c, false, sx(168), sy(157), sf(42), fText);
                             renderer->drawString("Resolution", false, sx(30), sy(225), sf(13), fLabel);
                             renderer->drawString(Resolutions_c, false, sx(30), sy(254), sf(19), fText);
@@ -1119,6 +1128,9 @@ public:
         if (settings.showFPS == true) {
             snprintf(PFPS_value_c, sizeof PFPS_value_c, "%1u", FPS);
             snprintf(FPS_value_c, sizeof FPS_value_c, "%.1f", useOldFPSavg ? FPSavg_old : FPSavg);
+            // Генерация кадров: в столбце PFPS — кадры игры (подпись «Игра»), FPS — кадры на экране.
+            if (fgActive.load(std::memory_order_acquire))
+                snprintf(PFPS_value_c, sizeof PFPS_value_c, "%.0f", fgGameFps);
             if (GameRunning && FPS < 240) smooth.pfps.feed(static_cast<float>(FPS));
             const float averageFps = useOldFPSavg ? FPSavg_old : FPSavg;
             if (GameRunning && std::isfinite(averageFps) && averageFps >= 0.0f && averageFps < 240.0f)
@@ -1296,6 +1308,8 @@ public:
         snprintf(Rotation_SpeedLevel_c, sizeof(Rotation_SpeedLevel_c), "%.1f%%", smooth.fan.value());
         snprintf(PFPS_value_c, sizeof(PFPS_value_c), "%.0f", smooth.pfps.value(static_cast<float>(FPS)));
         snprintf(FPS_value_c, sizeof(FPS_value_c), "%.1f", smooth.fps.value(useOldFPSavg ? FPSavg_old : FPSavg));
+        if (fgActive.load(std::memory_order_acquire))
+            snprintf(PFPS_value_c, sizeof(PFPS_value_c), "%.0f", fgGameFps);
         snprintf(BatteryDraw_c, sizeof(BatteryDraw_c), "%.2f W%.0f%% [%s]",
                  smooth.power.value(), smooth.battery.value(), BatteryTime_c);
         

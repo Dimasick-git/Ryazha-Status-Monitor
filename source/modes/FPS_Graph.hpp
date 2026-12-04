@@ -483,6 +483,21 @@ public:
             // FPS counter drawn above the dashed line but below the data line.
             if (FPSavg != 254.0)
                 renderer->drawString(FPSavg_c, false, pos_x, pos_y-5, size, settings.fpsColor);
+            // Генерация кадров: цифра — кадры на экране, справа от неё мелко столбиком «FG» и кадры игры. Не в углу
+            // графика: при 60 кадрах на экране линия идёт по самому верху.
+            if (FPSavg != 254.0 && fgActive.load(std::memory_order_acquire)) {
+                char game[16];
+                fgGameFpsText(game, sizeof(game), settings.useIntegerFPS);
+                const s16 small = std::max<s16>(10, size / 3);
+                const s32 colW = std::max<s32>(renderer->getTextDimensions("FG", false, small).first,
+                                               renderer->getTextDimensions(game, false, small).first);
+                const s32 right = final_base_x + rectangle_x + rectangle_width;
+                s32 fx = pos_x + static_cast<s32>(width) + 3;
+                if (fx + colW > right) fx = right - colW;
+                const s32 digitsTop = pos_y - 5 - (size * 7) / 10;   // верх цифр
+                renderer->drawString("FG", false, fx, digitsTop + small, small, settings.fpsColor);
+                renderer->drawString(game, false, fx, digitsTop + 2 * small + 2, small, settings.fpsColor);
+            }
 
             mutexLock(&readings_mutex);
             const size_t nReadings = readings.size();
@@ -619,6 +634,7 @@ public:
             if (SaltySharedDisplayRefreshRate)
                 refreshRate = SaltySharedDisplayRefreshRate;
             else refreshRate = 60;
+            refreshRate = fgGraphTop(refreshRate);   // генерация: шкала не ниже кадров на экране
 
             // Format the FPS counter string
             if (FPSavg < 254) {
