@@ -89,7 +89,7 @@ public:
 
         // Start touch polling thread for instant response at low FPS
         touchPollRunning.store(true, std::memory_order_release);
-        const Result touchPollRc = threadCreate(&touchPollThread, [](void* arg) -> void {
+        lazythread::start(&touchPollThread, [](void* arg) -> void {
             com_FPSGraph* overlay = static_cast<com_FPSGraph*>(arg);
             
             // Allow only Player 1 and handheld mode
@@ -222,14 +222,13 @@ public:
                 
                 svcSleepThread(16000000ULL*2); // 16ms polling
             }
-        }, this, NULL, 0x1000, 0x2B, -2);
-        touchPollStarted = hudtouch::startPoll(&touchPollThread, touchPollRc, "fps graph");
+        }, this, 0x1000, 0x2B, -2, "fps graph input poll", &touchPollStarted, true);
 
         // Graph sampler thread: fixed 10 Hz (100 ms), capped at 180 samples.
         // Mirrors the Mini embedded graph sampler so the time window is always
         // 18 seconds regardless of the overlay refresh rate setting.
         graphSampleRunning.store(true, std::memory_order_release);
-        threadCreate(&graphSampleThread, [](void* arg) -> void {
+        lazythread::start(&graphSampleThread, [](void* arg) -> void {
             com_FPSGraph* ov = static_cast<com_FPSGraph*>(arg);
             while (ov->graphSampleRunning.load(std::memory_order_acquire)) {
                 svcSleepThread(100'000'000ULL); // 100 ms = 10 Hz
@@ -261,22 +260,17 @@ public:
                 ov->readings.push_back(temp);
                 mutexUnlock(&ov->readings_mutex);
             }
-        }, this, NULL, 0x1000, 0x2B, -2);
-        threadStart(&graphSampleThread);
+        }, this, 0x1000, 0x2B, -2, "graph sampling");
     }
 
     ~com_FPSGraph() {
         // Stop touch polling thread
         touchPollRunning.store(false, std::memory_order_release);
-        if (touchPollStarted) {
-            threadWaitForExit(&touchPollThread);
-            threadClose(&touchPollThread);
-        }
+        lazythread::stop(&touchPollThread);   // не пошёл — снимается из очереди
 
         // Stop graph sampler thread
         graphSampleRunning.store(false, std::memory_order_release);
-        threadWaitForExit(&graphSampleThread);
-        threadClose(&graphSampleThread);
+        lazythread::stop(&graphSampleThread);   // не создался — ждать было нечего (ручка была мусорной)
 
         EndInfoThread();
         EndFPSCounterThread();
@@ -696,6 +690,9 @@ public:
     }
     
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override {
+        // Потоки режима, что не создались сразу (нет памяти), запускаются отсюда, когда она есть; поток опроса — только с
+        // чистого листа, без касания и удержания Plus в опросе из цикла кадров.
+        lazythread::poll(touchPollStarted || touchFallback.idle());
         // Поток опроса не создался — тот же опрос отсюда, каждый кадр (иначе HUD не берёт ни касание, ни Plus).
         if (!touchPollStarted) {
             const u64 fallbackKeys = touchFallback.step(buttonState, (u64)settings.touchMoveDelayMs * 1'000'000ULL,

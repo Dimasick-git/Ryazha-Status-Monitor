@@ -452,14 +452,16 @@ private:
     // Plus-hold focus mode: sets plusFocusActive after a configurable hold
     // ("Button Move Delay", default 1000 ms); cleared on release.
     // While active, handleInput switches to focusBackgroundColor and handles joystick flips.
-    // Опрос потока режима: поток зовёт шаг раз в 32 мс; не создался поток (общий запас потоков группы апплетов — у окна
-    // справа в меню HOME он кончался, 04.12) — тот же шаг зовёт handleInput, каждый кадр.
+    // Опрос потока режима: поток зовёт шаг раз в 32 мс; пока поток не создался (куча окна справа в меню HOME занята
+    // буфером кадра libnx, 04.12; он ждёт памяти в lazythread) — тот же шаг зовёт handleInput, каждый кадр.
     struct SwipePoll {
         PadState pad_p1{}, pad_handheld{};
         bool ready = false;
         u64 plusHoldStart = 0;
     };
     SwipePoll swipeFallback;   // состояние опроса из handleInput (поток не создался)
+    // Ни жеста, ни удержания Plus в опросе из цикла кадров — поток опроса может взять ввод с этого кадра.
+    bool swipeFallbackIdle() const { return !swipeFallback.plusHoldStart; }
 
     static void swipePollStep(FullOverlay* self, SwipePoll& s) {
         // Plus-hold threshold is user-configurable ("Button Move Delay").
@@ -583,16 +585,12 @@ public:
         // Start swipe-to-flip poll thread.
         // leventClear ensures the exit event starts non-signalled before threadStart.
         leventClear(&fullSwipeExitEvent);
-        swipePollStarted = hudtouch::startPoll(
-            &swipePollThread, threadCreate(&swipePollThread, swipePollFunc, this, nullptr, 0x1000, 0x2c, -2), "full");
+        lazythread::start(&swipePollThread, swipePollFunc, this, 0x1000, 0x2c, -2, "full swipe poll", &swipePollStarted, true);
     }
     ~FullOverlay() {
         fullPanelHidden = false;
         leventSignal(&fullSwipeExitEvent);
-        if (swipePollStarted) {
-            threadWaitForExit(&swipePollThread);
-            threadClose(&swipePollThread);
-        }
+        lazythread::stop(&swipePollThread);   // не пошёл — снимается из очереди
         CloseThreads();
         fixForeground = true;
         ult::useRightAlignment = originalUseRightAlignment;
@@ -1318,6 +1316,9 @@ public:
 
 
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override {
+        // Потоки режима, что не создались сразу (нет памяти), запускаются отсюда, когда она есть; поток опроса — только с
+        // чистого листа, без касания и удержания Plus в опросе из цикла кадров.
+        lazythread::poll(swipePollStarted || swipeFallbackIdle());
         // Поток опроса не создался — тот же опрос отсюда, каждый кадр.
         if (!swipePollStarted) swipePollStep(this, swipeFallback);
         // Minus collapses only the Full dashboard. The process, telemetry

@@ -148,7 +148,7 @@ public:
 
         // Start touch polling thread for instant response at low FPS
         touchPollRunning.store(true, std::memory_order_release);
-        const Result touchPollRc = threadCreate(&touchPollThread, [](void* arg) -> void {
+        lazythread::start(&touchPollThread, [](void* arg) -> void {
             com_FPS* overlay = static_cast<com_FPS*>(arg);
             
             // Allow only Player 1 and handheld mode
@@ -281,17 +281,13 @@ public:
                 
                 svcSleepThread(16000000ULL*2); // 16ms polling
             }
-        }, this, NULL, 0x1000, 0x2B, -2);
-        touchPollStarted = hudtouch::startPoll(&touchPollThread, touchPollRc, "fps counter");
+        }, this, 0x1000, 0x2B, -2, "fps counter input poll", &touchPollStarted, true);
     }
 
     ~com_FPS() {
         // Stop touch polling thread
         touchPollRunning.store(false, std::memory_order_release);
-        if (touchPollStarted) {
-            threadWaitForExit(&touchPollThread);
-            threadClose(&touchPollThread);
-        }
+        lazythread::stop(&touchPollThread);   // не пошёл — снимается из очереди
 
         TeslaFPS = 60;
         EndFPSCounterThread();
@@ -552,6 +548,9 @@ public:
     }
 
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override {
+        // Потоки режима, что не создались сразу (нет памяти), запускаются отсюда, когда она есть; поток опроса — только с
+        // чистого листа, без касания и удержания Plus в опросе из цикла кадров.
+        lazythread::poll(touchPollStarted || touchFallback.idle());
         // Поток опроса не создался — тот же опрос отсюда, каждый кадр (иначе HUD не берёт ни касание, ни Plus).
         if (!touchPollStarted) {
             const u64 fallbackKeys = touchFallback.step(buttonState, (u64)settings.touchMoveDelayMs * 1'000'000ULL,

@@ -374,8 +374,8 @@ private:
     // Plus-hold focus mode: sets plusFocusActive after a configurable hold
     // ("Button Move Delay", default 1000 ms); cleared on release.
     // While active, handleInput switches to focusBackgroundColor and handles joystick flips.
-    // Опрос потока режима: поток зовёт шаг раз в 32 мс; не создался поток (общий запас потоков группы апплетов — у окна
-    // справа в меню HOME он кончался, 04.12) — тот же шаг зовёт handleInput, каждый кадр.
+    // Опрос потока режима: поток зовёт шаг раз в 32 мс; пока поток не создался (куча окна справа в меню HOME занята
+    // буфером кадра libnx, 04.12; он ждёт памяти в lazythread) — тот же шаг зовёт handleInput, каждый кадр.
     struct SwipePoll {
         PadState pad_p1{}, pad_handheld{};
         HidTouchScreenState state{};
@@ -384,6 +384,8 @@ private:
         u64 touchStartNs = 0, plusHoldStart = 0;
     };
     SwipePoll swipeFallback;   // состояние опроса из handleInput (поток не создался)
+    // Ни жеста, ни удержания Plus в опросе из цикла кадров — поток опроса может взять ввод с этого кадра.
+    bool swipeFallbackIdle() const { return !swipeFallback.touching && !swipeFallback.plusHoldStart; }
 
     static void swipePollStep(MicroOverlay* self, SwipePoll& s) {
         static constexpr u64 SWIPE_WINDOW_NS      = 150'000'000ULL;  // 150 ms gesture window
@@ -583,8 +585,7 @@ public:
         // Start swipe-to-flip poll thread.
         // leventClear ensures the exit event starts non-signalled before threadStart.
         leventClear(&microSwipeExitEvent);
-        swipePollStarted = hudtouch::startPoll(
-            &swipePollThread, threadCreate(&swipePollThread, swipePollFunc, this, nullptr, 0x1000, 0x2c, -2), "micro");
+        lazythread::start(&swipePollThread, swipePollFunc, this, 0x1000, 0x2c, -2, "micro swipe poll", &swipePollStarted, true);
         
         // Pre-allocate render items vector
         //renderItems.reserve(8);
@@ -655,10 +656,7 @@ public:
     
     ~MicroOverlay() {
         leventSignal(&microSwipeExitEvent);
-        if (swipePollStarted) {
-            threadWaitForExit(&swipePollThread);
-            threadClose(&swipePollThread);
-        }
+        lazythread::stop(&swipePollThread);   // не пошёл — снимается из очереди
         CloseThreads();
         fixForeground = true;
         FullMode = true;
@@ -2544,8 +2542,7 @@ public:
             if (SaltySD) {
                 LoadSharedMemory();
                 //Assign NX-FPS to default core
-                threadCreate(&t6, CheckIfGameRunning, NULL, NULL, 0x1000, 0x38, -2);
-                threadStart(&t6);
+                lazythread::start(&t6, CheckIfGameRunning, NULL, 0x1000, 0x38, -2, "game watch");
             }
         }
 
@@ -3343,6 +3340,9 @@ public:
     }
     
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override {
+        // Потоки режима, что не создались сразу (нет памяти), запускаются отсюда, когда она есть; поток опроса — только с
+        // чистого листа, без касания и удержания Plus в опросе из цикла кадров.
+        lazythread::poll(swipePollStarted || swipeFallbackIdle());
         // Поток опроса не создался — тот же опрос отсюда, каждый кадр.
         if (!swipePollStarted) swipePollStep(this, swipeFallback);
         // ── Focus-end: re-enable frame limiter one frame after color reverts ──

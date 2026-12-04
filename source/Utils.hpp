@@ -31,6 +31,178 @@ inline tsl::Color monitorGlassPlate(tsl::Color color) {
     return color;
 }
 
+#include <malloc.h>   // mallinfo: свободное в куче newlib
+#include <reent.h>
+
+// Запас памяти видеочипа (libglass, glass_heap.cpp): куча процесса сверх кучи оверлея, из пула апплетов.
+namespace ryz::glass::heap {
+void* alloc(std::size_t size, std::size_t align) __attribute__((weak));
+void release(void* p) __attribute__((weak));
+std::size_t inUse() __attribute__((weak));
+std::size_t available() __attribute__((weak));
+}  // namespace ryz::glass::heap
+extern "C" char* fake_heap_start;                 // куча newlib (libnx): malloc берёт её через sbrk подряд отсюда
+extern "C" char* fake_heap_end;
+extern "C" u8 __tls_start[], __tls_end[];         // TLS потока, как в libnx thread.c
+
+// Потоки монитора, которые не создались сразу. 04.12, правое окно меню HOME (второй загрузчик, куча 6 МБ): режим строит
+// свои потоки, пока Tesla ещё держит буфер кадра libnx 1280x720 (3,75 МБ), куча кончается, и threadCreate отдаёт 0x559 —
+// libnx OutOfMemory, стек не выделился. Не создавались поток батареи и поток опроса касаний. Теперь такой поток ждёт в
+// очереди, и poll() из цикла кадров запускает его, как только есть память. Стек тогда — из запаса памяти видеочипа: куча
+// newlib не трогается, в ней должно остаться место под буфер libnx — его Tesla создаёт заново (ASSERT_FATAL), если
+// видеочип перестал отвечать. Нет запаса — из кучи, только если и после стека там хватает места под этот буфер.
+namespace lazythread {
+
+struct Entry {
+    Thread* thread = nullptr;
+    ThreadFunc entry = nullptr;
+    void* arg = nullptr;
+    size_t stack = 0;
+    int prio = 0, core = 0;
+    const char* name = "";
+    bool* started = nullptr;     // флаг режима «поток идёт»
+    bool input = false;          // опрос ввода: запускается, только пока опрос из цикла кадров не ведёт жест
+    bool running = false;
+    bool retryLogged = false;
+    void* reserveMem = nullptr;  // стек из запаса видеочипа: вернуть после threadClose
+    u64 failedTick = 0;
+};
+
+inline Entry g_entries[24];
+inline unsigned g_pending = 0;
+inline u64 g_lastTry = 0, g_firstPoll = 0;
+inline size_t g_lastInUse = ~size_t(0);
+
+constexpr u64 RetryNs = 250'000'000ULL;             // попытка раз в 250 мс
+constexpr u64 ReserveSettleNs = 1'500'000'000ULL;   // запас — не раньше чем через 1,5 с после первой попытки
+// В запасе остаётся на объекты импорта буферов дисплея (сотни байт каждый). Свободно в нём после подготовки видеочипа
+// ~0,5-1 МБ (1280x720: 14 МБ запаса, ~13,4 МБ занято), поэтому не больше.
+constexpr size_t ReserveHeadroom = 128 * 1024;
+constexpr size_t HeapHeadroom = 256 * 1024;
+
+inline Entry* find(Thread* t) {
+    for (Entry& e : g_entries)
+        if (e.thread == t) return &e;
+    return nullptr;
+}
+
+// Своя память под стек: threadCreate кладёт в неё и TLS с reent — столько же сверх стека, страницами.
+inline size_t ownStackBytes(size_t stack) {
+    const size_t extra = size_t(__tls_end - __tls_start) + sizeof(struct _reent) + 0x40;
+    return stack + ((extra + 0xFFF) & ~size_t(0xFFF));
+}
+
+// Буфер кадра, который Tesla создаёт через libnx (framebufferCreate: два буфера RGBA4444, строка по 64 байта, высота
+// по 128 строк).
+inline size_t libnxFramebufferBytes() {
+    const size_t w = tsl::cfg::FramebufferWidth, h = tsl::cfg::FramebufferHeight;
+    return 2 * (((w * 2 + 63) & ~size_t(63)) * ((h + 127) & ~size_t(127)));
+}
+
+// Свободное одним куском в конце кучи newlib: верхний кусок malloc и ещё не взятое у системы (arena — сколько malloc уже
+// взял через sbrk; sbrk в строгом C++ не объявлен).
+inline size_t heapTopFree() {
+    const struct mallinfo mi = mallinfo();
+    const size_t total = fake_heap_end > fake_heap_start ? size_t(fake_heap_end - fake_heap_start) : 0;
+    const size_t tail = total > size_t(mi.arena) ? total - size_t(mi.arena) : 0;
+    return size_t(mi.keepcost) + tail;
+}
+
+// Создать и запустить поток. Не вышло — в очередь, его запустит poll(). started — флаг режима «поток идёт».
+inline bool start(Thread* t, ThreadFunc entry, void* arg, size_t stack, int prio, int core, const char* name,
+                  bool* started = nullptr, bool input = false) {
+    Entry* e = find(t);
+    if (e && !e->running && g_pending) --g_pending;   // тот же поток заново: прежняя запись заменяется
+    if (!e) e = find(nullptr);
+    Result rc = threadCreate(t, entry, arg, nullptr, stack, prio, core);
+    if (R_SUCCEEDED(rc)) {
+        rc = threadStart(t);
+        if (R_FAILED(rc)) threadClose(t);
+    }
+    const bool ok = R_SUCCEEDED(rc);
+    if (started) *started = ok;
+    if (!e) {
+        tsl::dock::log("status monitor: no slot to track thread %s (0x%x)", name, static_cast<unsigned>(rc));
+        return ok;
+    }
+    *e = Entry{t, entry, arg, stack, prio, core, name, started, input, ok, false, nullptr, ok ? 0 : armGetSystemTick()};
+    if (!ok) {
+        ++g_pending;
+        tsl::dock::log("status monitor: thread %s did not start (0x%x): queued, it starts from the frame loop once there is "
+                       "memory%s", name, static_cast<unsigned>(rc),
+                       input ? " (till then touch and buttons are polled in the frame loop)" : "");
+    }
+    return ok;
+}
+
+// Дождаться потока и закрыть его; не пошёл — снять из очереди. Поток, созданный не через start(), не трогается.
+inline void stop(Thread* t) {
+    Entry* e = find(t);
+    if (!e) return;
+    if (e->running) {
+        threadWaitForExit(t);
+        threadClose(t);
+        if (e->reserveMem && ryz::glass::heap::release) ryz::glass::heap::release(e->reserveMem);
+    } else if (g_pending) {
+        --g_pending;
+    }
+    if (e->started) *e->started = false;
+    *e = Entry{};
+}
+
+// Из цикла кадров (handleInput): ожидающие потоки — раз в 250 мс. inputIdle — опрос из цикла кадров не ведёт касание или
+// удержание Plus: поток опроса берёт ввод только с чистого листа.
+inline void poll(bool inputIdle = true) {
+    if (!g_pending) return;
+    const u64 now = armGetSystemTick();
+    if (!g_firstPoll) g_firstPoll = now;
+    if (g_lastTry && armTicksToNs(now - g_lastTry) < RetryNs) return;
+    g_lastTry = now;
+    // Запас видеочипа — когда подготовка видеочипа своё уже взяла: она сверяет свободное один раз и потом берёт куски,
+    // поэтому ждём полторы секунды и неизменного занятого между попытками.
+    const bool haveReserve = ryz::glass::heap::alloc && ryz::glass::heap::release && ryz::glass::heap::inUse &&
+                             ryz::glass::heap::available;
+    const size_t inUse = haveReserve ? ryz::glass::heap::inUse() : 0;
+    const bool reserveSettled = haveReserve && inUse == g_lastInUse && armTicksToNs(now - g_firstPoll) >= ReserveSettleNs;
+    g_lastInUse = inUse;
+    for (Entry& e : g_entries) {
+        if (!e.thread || e.running || (e.input && !inputIdle)) continue;
+        const size_t own = ownStackBytes(e.stack);
+        void* mem = nullptr;
+        if (reserveSettled && ryz::glass::heap::available() >= own + ReserveHeadroom)
+            mem = ryz::glass::heap::alloc(own, 0x1000);
+        Result rc;
+        if (mem)
+            rc = threadCreate(e.thread, e.entry, e.arg, mem, own, e.prio, e.core);
+        else if (heapTopFree() >= own + libnxFramebufferBytes() + HeapHeadroom)
+            rc = threadCreate(e.thread, e.entry, e.arg, nullptr, e.stack, e.prio, e.core);
+        else
+            continue;
+        if (R_SUCCEEDED(rc)) {
+            rc = threadStart(e.thread);
+            if (R_FAILED(rc)) threadClose(e.thread);
+        }
+        if (R_FAILED(rc)) {
+            if (mem) ryz::glass::heap::release(mem);
+            if (!e.retryLogged) {
+                e.retryLogged = true;
+                tsl::dock::log("status monitor: thread %s still did not start (0x%x), memory was there", e.name,
+                               static_cast<unsigned>(rc));
+            }
+            continue;
+        }
+        e.running = true;
+        e.reserveMem = mem;
+        if (g_pending) --g_pending;
+        if (e.started) *e.started = true;
+        tsl::dock::log("status monitor: thread %s started %u ms later (stack from %s)", e.name,
+                       static_cast<unsigned>(armTicksToNs(now - e.failedTick) / 1'000'000ULL),
+                       mem ? "the GPU memory reserve" : "the heap");
+    }
+}
+
+}  // namespace lazythread
+
 // Режимы HUD (Mini, FPS, график, разрешения): удержание пальца берёт HUD и тащит, щипок меняет шрифт — только если палец
 // лёг на сам HUD. С 35f34f0 (20.08) удержание и щипок считались в любом месте экрана, и HUD таскался, жужжал и менял
 // шрифт от касаний меню оверлея, панели sys-quick и окна справа (03.12: «Status Monitor реагирует на касания в меню, когда
@@ -84,27 +256,19 @@ inline bool pressOnHud(int x, int y) {
 // Палец отпущен.
 inline void release() { owned.store(false, std::memory_order_release); }
 
-// Поток опроса режима HUD запущен? Нет — причина в журнал окон, а опрос идёт из главного потока (InputPoll).
-inline bool startPoll(Thread* thread, Result created, const char* mode) {
-    Result rc = created;
-    if (R_SUCCEEDED(rc)) rc = threadStart(thread);
-    if (R_SUCCEEDED(rc)) return true;
-    if (R_SUCCEEDED(created)) threadClose(thread);
-    tsl::dock::log("status monitor %s: input poll thread did not start (0x%x): touch and buttons polled in the frame loop", mode,
-                   static_cast<unsigned>(rc));
-    return false;
-}
-
 // Опрос касаний и кнопок режима HUD — то же, что делает его поток опроса раз в 32 мс: касание по самому HUD (решается в
 // миг касания), удержание до переноса, удержание Plus, кадры без ограничителя на время ввода. Нужен, когда поток не
-// создался: 04.12 HUD из правого окна меню HOME (второй загрузчик) не брал касаний вовсе — поток опроса создаётся
-// последним, после семи потоков данных, а потоки всех процессов группы апплетов (меню HOME, sys-quick, оба загрузчика)
-// — из одного запаса ядра. Тогда этот опрос зовёт handleInput, каждый кадр. Возвращает кнопки обоих контроллеров
+// создался: 04.12 HUD из правого окна меню HOME (второй загрузчик) не брал касаний вовсе — поток опроса создаётся, пока
+// куча окна (6 МБ) ещё занята буфером кадра libnx, и threadCreate отдаёт 0x559 (стек не выделился). Пока поток ждёт
+// памяти (lazythread), этот опрос зовёт handleInput, каждый кадр. Возвращает кнопки обоих контроллеров
 // (секундомер Mini).
 struct InputPoll {
     PadState p1{}, handheld{};
     bool ready = false, wasTouching = false, sequenceValid = false, resetOnce = true;
     u64 touchHoldStart = 0, plusHoldStart = 0;
+
+    // Ни касания, ни удержания Plus — поток опроса может взять ввод с этого кадра.
+    bool idle() const { return !wasTouching && !plusHoldStart; }
 
     template <typename Buttons>
     u64 step(Buttons& buttons, u64 touchHoldNs, u64 plusHoldNs) {
@@ -1564,14 +1728,12 @@ void StartBatteryThread() {
     //    leventClear(&threadexit);
     //}
     leventClear(&threadexit);
-    threadCreate(&t7, BatteryChecker, NULL, NULL, 0x2000, 0x3F, 3);
-    threadStart(&t7);
+    lazythread::start(&t7, BatteryChecker, NULL, 0x2000, 0x3F, 3, "battery");
 }
 
 void CloseBatteryThread() {
     leventSignal(&threadexit);
-    threadWaitForExit(&t7);
-    threadClose(&t7);
+    lazythread::stop(&t7);
 }
 
 
@@ -2371,58 +2533,37 @@ void StartThreads() {
     // Clear the thread exit event for new threads
     leventClear(&threadexit);
 
-    // Не создался поток данных (запас потоков группы апплетов — общий у меню HOME, sys-quick и обоих загрузчиков) —
-    // в журнал окон: его значения на экране тогда стоят.
-    const auto logThread = [](const char* what, Result rc) {
-        if (R_FAILED(rc)) tsl::dock::log("status monitor: thread %s did not start (0x%x)", what, static_cast<unsigned>(rc));
-    };
-    logThread("cpu core 0", threadCreate(&t0, CheckCore, &idletick0, NULL, 0x1000, 0x10, 0));
-    logThread("cpu core 1", threadCreate(&t1, CheckCore, &idletick1, NULL, 0x1000, 0x10, 1));
-    logThread("cpu core 2", threadCreate(&t2, CheckCore, &idletick2, NULL, 0x1000, 0x10, 2));
-    logThread("cpu core 3", threadCreate(&t3, CheckCore, &idletick3, NULL, 0x1000, 0x10, 3));
+    // Не создался поток (куча окна справа в меню HOME, 04.12) — он в очереди lazythread, его запустит цикл кадров.
+    lazythread::start(&t0, CheckCore, &idletick0, 0x1000, 0x10, 0, "cpu core 0");
+    lazythread::start(&t1, CheckCore, &idletick1, 0x1000, 0x10, 1, "cpu core 1");
+    lazythread::start(&t2, CheckCore, &idletick2, 0x1000, 0x10, 2, "cpu core 2");
+    lazythread::start(&t3, CheckCore, &idletick3, 0x1000, 0x10, 3, "cpu core 3");
 
     //threadCreate(&t0, CheckCore, &coreIds[0], NULL, 0x1000, 0x10, 0);
     //threadCreate(&t1, CheckCore, &coreIds[1], NULL, 0x1000, 0x10, 1);
     //threadCreate(&t2, CheckCore, &coreIds[2], NULL, 0x1000, 0x10, 2);
     //threadCreate(&t3, CheckCore, &coreIds[3], NULL, 0x1000, 0x10, 3);
-    logThread("misc", threadCreate(&t4, Misc, NULL, NULL, 0x4000, 0x3F, -2));
-    logThread("gpu load", threadCreate(&t5, gpuLoadThread, NULL, NULL, 0x1000, 0x3F, -2));
-    logThread("battery", threadCreate(&t7, BatteryChecker, NULL, NULL, 0x4000, 0x3F, -2));
-
-    threadStart(&t0);
-    threadStart(&t1);
-    threadStart(&t2);
-    threadStart(&t3);
-    threadStart(&t4);
-    threadStart(&t5);
-    threadStart(&t7);
-
+    lazythread::start(&t4, Misc, NULL, 0x4000, 0x3F, -2, "misc");
+    lazythread::start(&t5, gpuLoadThread, NULL, 0x1000, 0x3F, -2, "gpu load");
+    lazythread::start(&t7, BatteryChecker, NULL, 0x4000, 0x3F, -2, "battery");
     if (SaltySD) {
         //Assign NX-FPS to default core
-        threadCreate(&t6, CheckIfGameRunning, NULL, NULL, 0x1000, 0x38, -2);
-        threadStart(&t6);
+        lazythread::start(&t6, CheckIfGameRunning, NULL, 0x1000, 0x38, -2, "game watch");
     }
 }
 
 //End reading all stats
 void CloseThreads() {
     leventSignal(&threadexit);
-    threadWaitForExit(&t0);
-    threadWaitForExit(&t1);
-    threadWaitForExit(&t2);
-    threadWaitForExit(&t3);
-    threadWaitForExit(&t4);
-    threadWaitForExit(&t5);
-    threadWaitForExit(&t6);
-    threadWaitForExit(&t7);
-    threadClose(&t0);
-    threadClose(&t1);
-    threadClose(&t2);
-    threadClose(&t3);
-    threadClose(&t4);
-    threadClose(&t5);
-    threadClose(&t6);
-    threadClose(&t7);
+    // Поток, который так и не пошёл, просто снимается из очереди.
+    lazythread::stop(&t0);
+    lazythread::stop(&t1);
+    lazythread::stop(&t2);
+    lazythread::stop(&t3);
+    lazythread::stop(&t4);
+    lazythread::stop(&t5);
+    lazythread::stop(&t6);
+    lazythread::stop(&t7);
 }
 
 //Separate functions dedicated to "FPS Counter" mode
@@ -2458,60 +2599,42 @@ void FPSCounter(void*) {
 void StartFPSCounterThread() {
     leventClear(&threadexit);
 
-    threadCreate(&t6, CheckIfGameRunning, NULL, NULL, 0x1000, 0x38, -2);
-    threadStart(&t6);
-
-    threadCreate(&t4, FPSCounter, NULL, NULL, 0x1000, 0x3F, 3);
-    threadStart(&t4);
+    lazythread::start(&t6, CheckIfGameRunning, NULL, 0x1000, 0x38, -2, "game watch");
+    lazythread::start(&t4, FPSCounter, NULL, 0x1000, 0x3F, 3, "fps counter");
 }
 
 void EndFPSCounterThread() {
     leventSignal(&threadexit);
-    threadWaitForExit(&t6);
-    threadWaitForExit(&t4);
-    threadClose(&t6);
-    threadClose(&t4);
+    lazythread::stop(&t6);
+    lazythread::stop(&t4);
 }
 
 void StartInfoThread() {
     // Clear the thread exit event for new threads
     leventClear(&threadexit);
 
-    threadCreate(&t0, CheckCore, &idletick0, NULL, 0x1000, 0x10, 0);
-    threadCreate(&t1, CheckCore, &idletick1, NULL, 0x1000, 0x10, 1);
-    threadCreate(&t2, CheckCore, &idletick2, NULL, 0x1000, 0x10, 2);
-    threadCreate(&t3, CheckCore, &idletick3, NULL, 0x1000, 0x10, 3);
+    lazythread::start(&t0, CheckCore, &idletick0, 0x1000, 0x10, 0, "cpu core 0");
+    lazythread::start(&t1, CheckCore, &idletick1, 0x1000, 0x10, 1, "cpu core 1");
+    lazythread::start(&t2, CheckCore, &idletick2, 0x1000, 0x10, 2, "cpu core 2");
+    lazythread::start(&t3, CheckCore, &idletick3, 0x1000, 0x10, 3, "cpu core 3");
 
     //threadCreate(&t1, CheckCore, &coreIds[0], NULL, 0x1000, 0x10, 0);
     //threadCreate(&t2, CheckCore, &coreIds[1], NULL, 0x1000, 0x10, 1);
     //threadCreate(&t3, CheckCore, &coreIds[2], NULL, 0x1000, 0x10, 2);
     //threadCreate(&t4, CheckCore, &coreIds[3], NULL, 0x1000, 0x10, 3);
-    threadCreate(&t7, Misc3, NULL, NULL, 0x1000, 0x3F, -2);
-
-    threadStart(&t0);
-    threadStart(&t1);
-    threadStart(&t2);
-    threadStart(&t3);
-    threadStart(&t7);
+    lazythread::start(&t7, Misc3, NULL, 0x1000, 0x3F, -2, "misc");
 }
 
 void EndInfoThread() {
     // Signal the thread exit event
     leventSignal(&threadexit);
 
-    // Wait for all threads to exit
-    threadWaitForExit(&t0);
-    threadWaitForExit(&t1);
-    threadWaitForExit(&t2);
-    threadWaitForExit(&t3);
-    threadWaitForExit(&t7);
-
-    // Close thread handles
-    threadClose(&t0);
-    threadClose(&t1);
-    threadClose(&t2);
-    threadClose(&t3);
-    threadClose(&t7);
+    // Wait for all threads to exit and close them (a thread that never started is just dropped from the queue)
+    lazythread::stop(&t0);
+    lazythread::stop(&t1);
+    lazythread::stop(&t2);
+    lazythread::stop(&t3);
+    lazythread::stop(&t7);
 }
 
 // String formatting functions

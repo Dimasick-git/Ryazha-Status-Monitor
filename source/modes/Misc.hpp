@@ -1,27 +1,22 @@
 class OtherMenu;
 
 void StartMiscThread() {
-    // Wait for existing thread to exit
-    threadWaitForExit(&t0);
+    // Wait for existing thread to exit and close it
+    lazythread::stop(&t0);
     
     // Clear the thread exit event for new thread
     leventClear(&threadexit);
     
-    // Close and recreate thread
-    threadClose(&t0);
-    threadCreate(&t0, Misc2, NULL, NULL, 0x1000, 0x3F, 3);
-    threadStart(&t0);
+    // Recreate thread (no memory now — it starts from the frame loop later)
+    lazythread::start(&t0, Misc2, NULL, 0x1000, 0x3F, 3, "misc");
 }
 
 void EndMiscThread() {
     // Signal the thread exit event
     leventSignal(&threadexit);
     
-    // Wait for thread to exit
-    threadWaitForExit(&t0);
-    
-    // Close thread handle
-    threadClose(&t0);
+    // Wait for thread to exit and close it (never started — just dropped from the queue)
+    lazythread::stop(&t0);
 }
 
 class MiscOverlay : public tsl::Gui {
@@ -170,6 +165,7 @@ public:
     }
 
     virtual bool handleInput(u64 keysDown, u64 keysHeld, const HidTouchState &touchPos, HidAnalogStickState joyStickPosLeft, HidAnalogStickState joyStickPosRight) override {
+        lazythread::poll();   // поток, что не создался сразу, — когда есть память
         if (keysHeld & KEY_Y) {
             Nifm_showpass = true;
         }

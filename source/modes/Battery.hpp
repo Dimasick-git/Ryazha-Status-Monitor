@@ -207,6 +207,7 @@ public:
     }
     
     virtual bool handleInput(uint64_t keysDown, uint64_t keysHeld, touchPosition touchInput, JoystickPosition leftJoyStick, JoystickPosition rightJoyStick) override {
+        lazythread::poll();   // поток, что не создался сразу, — когда есть память
         if (keysDown & KEY_B) {
             isRendering = false;
             leventSignal(&renderingStopEvent);
