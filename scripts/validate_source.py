@@ -24,7 +24,7 @@ def validate_metadata() -> None:
     makefile = read_text(ROOT / "Makefile")
     match = re.search(r"^APP_VERSION\s*:=\s*([^\s]+)", makefile, re.MULTILINE)
     require(match is not None, "Makefile must define APP_VERSION")
-    require(match.group(1) == "1.5.5", "APP_VERSION must be 1.5.5")
+    require(match.group(1) == "1.5.6", "APP_VERSION must be 1.5.6")
     require("lib/libryazhahand/ryazhahand.mk" in makefile, "Makefile must include libryazhahand")
     require("lib/libultrahand/ultrahand.mk" not in makefile, "Makefile must not include libultrahand")
 

@@ -38,7 +38,7 @@ include $(DEVKITPRO)/libnx/switch_rules
 #   NACP building is skipped as well.
 #---------------------------------------------------------------------------------
 APP_TITLE	:=	Ryazha Status Monitor
-APP_VERSION	:=	1.5.5
+APP_VERSION	:=	1.5.6
 TARGET		:=	Ryazha-Status-Monitor
 BUILD		:=	build
 SOURCES		:=	source
