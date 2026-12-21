@@ -1,3 +1,4 @@
+#include "../SystemClock.hpp"
 class MainMenu;
 // Sentinel character prepended to single-digit percentages so fixed-width bracket
 // strings like "[#4% #8%]" keep a stable pixel width across 1- and 2-digit values.
@@ -5003,9 +5004,7 @@ public:
                     strcat(Temp, swStr);
                 } else {
                     char dateTimeStr[64];
-                    time_t rawtime = time(NULL);
-                    struct tm *timeinfo = localtime(&rawtime);
-                    strftime(dateTimeStr, sizeof(dateTimeStr), settings.dtcFormat.c_str(), timeinfo);
+                    monitorClock::format(dateTimeStr, sizeof(dateTimeStr), settings.dtcFormat.c_str());
                     if (settings.showStackedDTC) {
                         // Split at DIVIDER_SYMBOL: top half goes on row 1, bottom half on row 2.
                         // If the user's format has no DIVIDER_SYMBOL, fall back to the whole

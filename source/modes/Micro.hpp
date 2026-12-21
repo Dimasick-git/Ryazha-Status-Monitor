@@ -1,3 +1,4 @@
+#include "../SystemClock.hpp"
 class MainMenu;
 // Sentinel character prepended to single-digit percentages so fixed-width bracket
 // strings like "[#4% #8%]" keep a stable pixel width across 1- and 2-digit values.
@@ -3322,9 +3323,7 @@ public:
             if (timer) {
                 swFormat(DTC_c, sizeof(DTC_c));
             } else {
-                time_t rawtime = time(NULL);
-                struct tm *timeinfo = localtime(&rawtime);
-                strftime(DTC_c, sizeof(DTC_c), settings.dtcFormat.c_str(), timeinfo);
+                monitorClock::format(DTC_c, sizeof(DTC_c), settings.dtcFormat.c_str());
             }
         }
 

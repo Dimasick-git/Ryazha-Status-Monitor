@@ -1,6 +1,6 @@
 # Ryazha-Status-Monitor
 
-[![Version](https://img.shields.io/badge/version-1.5.6-F7B733?style=flat-square)](https://github.com/Dimasick-git/Ryazha-Status-Monitor/releases/latest)
+[![Version](https://img.shields.io/badge/version-1.5.7-F7B733?style=flat-square)](https://github.com/Dimasick-git/Ryazha-Status-Monitor/releases/latest)
 [![Build](https://github.com/Dimasick-git/Ryazha-Status-Monitor/actions/workflows/build-release.yml/badge.svg)](https://github.com/Dimasick-git/Ryazha-Status-Monitor/actions/workflows/build-release.yml)
 [![Latest release](https://img.shields.io/github/v/release/Dimasick-git/Ryazha-Status-Monitor?style=flat-square)](https://github.com/Dimasick-git/Ryazha-Status-Monitor/releases/latest)
 
