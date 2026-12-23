@@ -461,8 +461,6 @@ private:
     // Опрос потока режима: поток зовёт шаг раз в 32 мс; пока поток не создался (куча окна справа в меню HOME занята
     // буфером кадра libnx, 04.12; он ждёт памяти в lazythread) — тот же шаг зовёт handleInput, каждый кадр.
     struct SwipePoll {
-        PadState pad_p1{}, pad_handheld{};
-        bool ready = false;
         u64 plusHoldStart = 0;
     };
     SwipePoll swipeFallback;   // состояние опроса из handleInput (поток не создался)
@@ -472,22 +470,12 @@ private:
     static void swipePollStep(FullOverlay* self, SwipePoll& s) {
         // Plus-hold threshold is user-configurable ("Button Move Delay").
         const u64 PLUS_HOLD_NS = (u64)self->settings.buttonMoveDelayMs * 1'000'000ULL;
-        if (!s.ready) {
-            // HID setup — same as Mini's touch poll thread: allow P1 + Handheld.
-            const HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
-            hidSetSupportedNpadIdType(id_list, 2);
-            padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
-            padInitialize(&s.pad_p1,       HidNpadIdType_No1);
-            padInitialize(&s.pad_handheld, HidNpadIdType_Handheld);
-            s.ready = true;
-        }
 
         const u64 nowNs = armTicksToNs(armGetSystemTick());
 
         // -- Plus-hold focus mode ------------------------------------------
-        padUpdate(&s.pad_p1);
-        padUpdate(&s.pad_handheld);
-        const u64 keysHeld = padGetButtons(&s.pad_p1) | padGetButtons(&s.pad_handheld);
+        // Any mix of controllers and Joy-Con, the library sets them up
+        const u64 keysHeld = tsl::pads::heldByOne().held;
         const bool plusOnly = (keysHeld & KEY_PLUS) && !(keysHeld & ~KEY_PLUS & ALL_KEYS_MASK);
 
         if (plusOnly) {

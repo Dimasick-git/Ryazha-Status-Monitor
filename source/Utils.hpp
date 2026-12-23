@@ -263,8 +263,7 @@ inline void release() { owned.store(false, std::memory_order_release); }
 // памяти (lazythread), этот опрос зовёт handleInput, каждый кадр. Возвращает кнопки обоих контроллеров
 // (секундомер Mini).
 struct InputPoll {
-    PadState p1{}, handheld{};
-    bool ready = false, wasTouching = false, sequenceValid = false, resetOnce = true;
+    bool wasTouching = false, sequenceValid = false, resetOnce = true;
     u64 touchHoldStart = 0, plusHoldStart = 0;
 
     // Ни касания, ни удержания Plus — поток опроса может взять ввод с этого кадра.
@@ -272,14 +271,6 @@ struct InputPoll {
 
     template <typename Buttons>
     u64 step(Buttons& buttons, u64 touchHoldNs, u64 plusHoldNs) {
-        if (!ready) {
-            const HidNpadIdType ids[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
-            hidSetSupportedNpadIdType(ids, 2);
-            padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
-            padInitialize(&p1, HidNpadIdType_No1);
-            padInitialize(&handheld, HidNpadIdType_Handheld);
-            ready = true;
-        }
         bool inputDetected = false;
         const u64 now = armTicksToNs(armGetSystemTick());
         HidTouchScreenState state = {};
@@ -310,9 +301,8 @@ struct InputPoll {
             release();
             buttons.touchDragActive.exchange(false, std::memory_order_acq_rel);
         }
-        padUpdate(&p1);
-        padUpdate(&handheld);
-        const u64 keysHeld = padGetButtons(&p1) | padGetButtons(&handheld);
+        // Any mix of controllers and Joy-Con, the library sets them up
+        const u64 keysHeld = tsl::pads::heldByOne().held;
         if ((keysHeld & KEY_PLUS) && !(keysHeld & ~KEY_PLUS & ALL_KEYS_MASK)) {
             if (plusHoldStart == 0) plusHoldStart = now;
             if (now - plusHoldStart >= plusHoldNs) {

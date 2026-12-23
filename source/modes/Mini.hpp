@@ -453,21 +453,6 @@ public:
         lazythread::start(&touchPollThread, [](void* arg) -> void {
             MiniOverlay* overlay = static_cast<MiniOverlay*>(arg);
             
-            // Allow only Player 1 and handheld mode
-            const HidNpadIdType id_list[2] = { HidNpadIdType_No1, HidNpadIdType_Handheld };
-            
-            // Configure HID system to only listen to these IDs
-            hidSetSupportedNpadIdType(id_list, 2);
-            
-            // Configure input for up to 2 supported controllers (P1 + Handheld)
-            padConfigureInput(2, HidNpadStyleSet_NpadStandard | HidNpadStyleTag_NpadSystemExt);
-            
-            // Initialize separate pad states for both controllers
-            PadState pad_p1;
-            PadState pad_handheld;
-            padInitialize(&pad_p1, HidNpadIdType_No1);
-            padInitialize(&pad_handheld, HidNpadIdType_Handheld);
-            
             u64 plusHoldStart = 0;
             u64 touchHoldStart = 0;
             // Touch must ORIGINATE inside the overlay bounds to arm repositioning.
@@ -536,14 +521,8 @@ public:
                         overlay->buttonState.touchDragActive.exchange(false, std::memory_order_acq_rel);
                     }
                     
-                    // Poll buttons from both controllers
-                    padUpdate(&pad_p1);
-                    padUpdate(&pad_handheld);
-                    //const u64 keysHeld_p1 = padGetButtons(&pad_p1);
-                    //const u64 keysHeld_handheld = padGetButtons(&pad_handheld);
-                    
-                    // Combine input from both controllers
-                    const u64 keysHeld = padGetButtons(&pad_p1) | padGetButtons(&pad_handheld);
+                    // Any mix of controllers and Joy-Con, the library sets them up
+                    const u64 keysHeld = tsl::pads::heldByOne().held;
                     
                     // Track PLUS hold duration
                     if ((keysHeld & KEY_PLUS) && !(keysHeld & ~KEY_PLUS & ALL_KEYS_MASK)) {
