@@ -7,7 +7,7 @@ on:
     tags:
       - 'v*'
       - '*-deko3d'
-      - '*-sys-quick'
+      - '[0-9]+.[0-9]+.[0-9]+'
   pull_request:
   workflow_dispatch:
 
@@ -50,10 +50,9 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           APP_VERSION=$(sed -nE 's/^APP_VERSION[[:space:]]*:=[[:space:]]*([^[:space:]]+).*$/\1/p' Makefile)
-          EXPECTED_TAG="v${APP_VERSION}"
           NORMALIZED_TAG="${RELEASE_TAG#v}"
-          if [ "$NORMALIZED_TAG" != "$APP_VERSION" ] && [ "$NORMALIZED_TAG" != "$APP_VERSION-deko3d" ] && [ "$NORMALIZED_TAG" != "$APP_VERSION-sys-quick" ]; then
-            echo "::error::Tag $RELEASE_TAG does not match APP_VERSION $APP_VERSION (expected $EXPECTED_TAG)."
+          if [ "$NORMALIZED_TAG" != "$APP_VERSION" ] && [ "$NORMALIZED_TAG" != "$APP_VERSION-deko3d" ]; then
+            echo "::error::Tag $RELEASE_TAG does not match APP_VERSION $APP_VERSION (expected $APP_VERSION)."
             exit 1
           fi
 

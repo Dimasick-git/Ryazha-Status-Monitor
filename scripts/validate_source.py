@@ -27,7 +27,7 @@ def validate_metadata() -> None:
     version = match.group(1)
     require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version) is not None, "APP_VERSION must be X.Y.Z")
     require(f"version-{version}-" in (ROOT / "README.md").read_text(encoding="utf-8"), "README version mismatch")
-    require(f" {version}-sys-quick" in (ROOT / "docs/RELEASE_NOTES_DEKO3D.md").read_text(encoding="utf-8").splitlines()[0], "Release notes version mismatch")
+    require((ROOT / "docs/RELEASE_NOTES_DEKO3D.md").read_text(encoding="utf-8").splitlines()[0].endswith(f" {version}"), "Release notes version mismatch")
     require("lib/libryazhahand/ryazhahand.mk" in makefile, "Makefile must include libryazhahand")
     require("lib/libultrahand/ultrahand.mk" not in makefile, "Makefile must not include libultrahand")
 
