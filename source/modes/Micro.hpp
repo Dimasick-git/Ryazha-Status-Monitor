@@ -396,7 +396,7 @@ private:
         const u64 nowNs = armTicksToNs(armGetSystemTick());
 
         // ── Touch-swipe-to-flip ───────────────────────────────────────────
-        if (hidGetTouchScreenStates(&s.state, 1) && s.state.count > 0) {
+        if (tsl::pads::touch(s.state)) {
             const int ty = static_cast<int>(s.state.touches[0].y);
 
             if (!s.touching) {

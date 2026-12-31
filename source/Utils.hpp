@@ -274,7 +274,7 @@ struct InputPoll {
         bool inputDetected = false;
         const u64 now = armTicksToNs(armGetSystemTick());
         HidTouchScreenState state = {};
-        if (hidGetTouchScreenStates(&state, 1) && state.count > 0) {
+        if (tsl::pads::touch(state)) {
             const bool inBounds = wasTouching ? sequenceValid
                                               : pressOnHud(static_cast<int>(state.touches[0].x),
                                                            static_cast<int>(state.touches[0].y));

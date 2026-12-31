@@ -176,7 +176,7 @@ public:
                     const u64 now = armTicksToNs(armGetSystemTick());
                     
                     // Check touch in bounds
-                    if (hidGetTouchScreenStates(&state, 1) && state.count > 0) {
+                    if (tsl::pads::touch(state)) {
                         const int touchX = state.touches[0].x;
                         const int touchY = state.touches[0].y;
                         
@@ -553,7 +553,7 @@ public:
         // Read the physical touchscreen directly. Framework coordinates can be
         // stale while a movable VI layer is repositioned.
         HidTouchScreenState rawTouchState = {};
-        const bool currentTouchDetected = hidGetTouchScreenStates(&rawTouchState, 1) > 0 && rawTouchState.count > 0;
+        const bool currentTouchDetected = tsl::pads::touch(rawTouchState);
         const HidTouchState& activeTouchPos = currentTouchDetected ? rawTouchState.touches[0] : touchPos;
 
         // Two-finger pinch changes persisted font sizes. One gesture is limited
